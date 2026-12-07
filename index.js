@@ -6083,7 +6083,7 @@ async function uploadTempImage(imageBuffer, mime = 'image/jpeg') {
 
 // Google Lens (via SerpAPI : SERPAPI_KEY, 100 recherches gratuites par mois)
 async function searchGoogleLens(imageBuffer, mime = 'image/jpeg') {
-  const key = cleanEnv(process.env.SERPAPI_KEY);
+  const key = CONFIG.serpApiKey;
   if (!key) return null;
 
   const imageUrl = await uploadTempImage(imageBuffer, mime);
@@ -6303,7 +6303,7 @@ async function handleSourceCommand(jid, message, sender) {
 
   const lens = await inferWorkFromLens(lensMatches).catch(e => warn('analyse Lens', e));
 
-  const noEngineKeys = !cleanEnv(process.env.SAUCENAO_KEY) && !cleanEnv(process.env.SERPAPI_KEY);
+  const noEngineKeys = !cleanEnv(process.env.SAUCENAO_KEY) && !CONFIG.serpApiKey;
   const hint =
     noEngineKeys && isOwnerMessage(message)
       ? 'ℹ️ Pour une vraie recherche type Google Lens, ajoute SAUCENAO_KEY (gratuit sur saucenao.com) et SERPAPI_KEY (serpapi.com) dans tes variables.'
