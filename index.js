@@ -6166,6 +6166,7 @@ async function analyzeImageWithVision(imageBuffer, mime = 'image/jpeg') {
 function buildSourceReply({ trace, sauce, lens, vision, hint }) {
   const lines = [];
   const strongTrace = trace && trace.title && trace.similarity >= 0.92;
+  const weakTrace = trace && trace.title && trace.similarity >= 0.8 && !strongTrace;
   const topSauce = Array.isArray(sauce) && sauce.length ? sauce[0] : null;
   const sureSauce = topSauce && topSauce.title && topSauce.similarity >= 85;
   const lensOk = lens && lens.titre && Number(lens.certitude) >= 60;
@@ -6205,6 +6206,8 @@ function buildSourceReply({ trace, sauce, lens, vision, hint }) {
     if (Array.isArray(vision.personnages) && vision.personnages.length) {
       lines.push(`• Personnage(s) : ${vision.personnages.slice(0, 4).join(', ')}`);
     }
+  } else if (weakTrace || (topSauce && topSauce.title && topSauce.similarity >= 70)) {
+    lines.push('🤔 Je ne suis pas certaine de la source, voici ma meilleure piste.');
   } else {
     lines.push('🤔 Je n’ai pas réussi à identifier cette image.');
   }
@@ -6212,6 +6215,13 @@ function buildSourceReply({ trace, sauce, lens, vision, hint }) {
   // Piste secondaire quand la correspondance est moyenne
   if (!found && topSauce && topSauce.title && topSauce.similarity >= 70) {
     lines.push('', `💡 Piste : *${topSauce.title}* (${Math.round(topSauce.similarity)} %), à vérifier.`);
+  }
+
+  if (!found && weakTrace) {
+    lines.push(
+      '',
+      `💡 Piste : *${trace.title}* (${Math.round(trace.similarity * 100)} %)${trace.episode ? `, épisode ${trace.episode}` : ''}, à vérifier.`
+    );
   }
 
   if (vision) {
@@ -6325,14 +6335,15 @@ const VOICE_CONFIG = {
     'fr-FR-DeniseNeural',
     'fr-FR-EloiseNeural'
   ].filter(Boolean),
-  pitch: Number(cleanEnv(process.env.VOICE_PITCH_HZ)) || 10,
-  rate: Number(cleanEnv(process.env.VOICE_RATE_PCT)) || 4,
+  pitch: Number(cleanEnv(process.env.VOICE_PITCH_HZ)) || 8,
+  rate: Number(cleanEnv(process.env.VOICE_RATE_PCT)) || 3,
   maxChars: 650,
   maxSegments: 8
 };
 
 // Mots d'animé mal lus par une voix française (écriture phonétique pour la synthèse uniquement)
 const VOICE_PRONUNCIATIONS = [
+  [/\bkay\s*[≈=~\-]*\s*den\b/gi, 'Kéïdeune'],
   [/\bbankai\b/gi, 'bankaï'],
   [/\bshikai\b/gi, 'chikaï'],
   [/\bkamehameha\b/gi, 'kaméhaméha'],
@@ -6356,8 +6367,9 @@ function prepareSpeechText(text) {
     .replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}]/gu, ' ')
     .replace(/[*_`#•◈✦┃╭╮╰╯━─│├└♪♫]/g, ' ');
 
+  // Les noms sont corrigés AVANT de retirer les symboles (« KAY≈DEN » -> « Kéïdeune »)
   for (const [pattern, spoken] of VOICE_PRONUNCIATIONS) out = out.replace(pattern, spoken);
-  return out.replace(/~+/g, ' ').replace(/[ \t]+/g, ' ').trim();
+  return out.replace(/[~≈]+/g, ' ').replace(/[ \t]+/g, ' ').trim();
 }
 
 // Allonge la dernière voyelle d'un mot (« lumière » -> « lumièèère ») pour imiter une note tenue
@@ -8070,7 +8082,8 @@ async function prepareBankQuizQuestions(session) {
 
   const fromBank = bank.map(row => buildBankQuestion(category, row));
   const fromReserve = [];
-  for (const row of await quizReserveRows(category, level)) {
+  const reserveRows = quizAiDisabled() ? [] : await quizReserveRows(category, level);
+  for (const row of reserveRows) {
     try {
       const q = JSON.parse(String(row.payload));
       if (q?.question && q?.answer) fromReserve.push(q);
@@ -8378,9 +8391,10 @@ const QUIZ_RESERVE_DAILY_BATCHES = 20; // plafond par jour pour ménager le quot
 let quizReserveDay = '';
 let quizReserveDayCount = 0;
 
-// QUIZ_AI=0 dans les variables désactive la génération IA (la banque intégrée suffit alors)
+// Les questions générées par l'IA sont DÉSACTIVÉES par défaut (qualité trop irrégulière) :
+// seule la banque vérifiée à la main est utilisée. Pour les réactiver : variable QUIZ_AI=1
 function quizAiDisabled() {
-  return cleanEnv(process.env.QUIZ_AI) === '0';
+  return cleanEnv(process.env.QUIZ_AI) !== '1';
 }
 
 function quizReserveDailyBatches() {
@@ -8537,6 +8551,12 @@ async function refillQuizReserveOnce() {
 function startQuizReserveWorker() {
   if (quizReserveWorkerStarted) return;
   quizReserveWorkerStarted = true;
+
+  if (quizAiDisabled()) {
+    // On supprime les anciennes questions générées par l'IA : il ne reste que la banque vérifiée
+    executeDbWithRetry({ sql: 'DELETE FROM quiz_reserve', args: [] }).catch(() => {});
+    return;
+  }
 
   const loop = async () => {
     let delay = 10 * 60 * 1000;
