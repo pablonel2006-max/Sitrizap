@@ -102,6 +102,7 @@ const CONFIG = {
   tursoUrl: cleanEnv(process.env.TURSO_DATABASE_URL),
   tursoToken: cleanEnv(process.env.TURSO_AUTH_TOKEN),
   serpApiKey: cleanEnv(process.env.SERPAPI_API_KEY || process.env.SERPAPI_KEY),
+  geminiKey: cleanEnv(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY),
   tavilyKey: cleanEnv(process.env.TAVILY_API_KEY),
   serperKey: cleanEnv(process.env.SERPER_API_KEY),
   pixabayKey: cleanEnv(process.env.PIXABAY_API_KEY),
@@ -5468,7 +5469,12 @@ async function multimediaNotIntegrated(jid, message, command) {
 
 function parseCommand(text = '') {
   const match = String(text).trim().match(/^x([a-z]+)(?:[\s-]+([\s\S]*))?$/i);
-  if (!match) return null;
+
+  // « lens » écrit sans X : accepté (le traitement ignore le message s'il n'y a aucune image)
+  if (!match) {
+    const bare = String(text).trim().match(/^lens(?:[\s-]+([\s\S]*))?$/i);
+    return bare ? { command: 'lens', args: (bare[1] || '').trim(), bare: true } : null;
+  }
 
   return {
     command: match[1].toLowerCase(),
@@ -6095,7 +6101,11 @@ async function searchGoogleLens(imageBuffer, mime = 'image/jpeg') {
   const matches = Array.isArray(res.data?.visual_matches) ? res.data.visual_matches : [];
   return matches
     .slice(0, 12)
-    .map(m => ({ title: String(m.title || '').slice(0, 140), source: String(m.source || '').slice(0, 40) }))
+    .map(m => ({
+      title: String(m.title || '').slice(0, 140),
+      source: String(m.source || '').slice(0, 40),
+      link: String(m.link || '').slice(0, 300)
+    }))
     .filter(m => m.title);
 }
 
@@ -6143,14 +6153,14 @@ const SOURCE_VISION_PROMPT = `Analyse cette image envoyée dans un groupe WhatsA
 - "certitude" : nombre de 0 à 100.
 N'invente rien : si tu n'es pas sûr de l'œuvre, laisse "titre" vide. Pour un fanart, indique que c'est un fanart.`;
 
-async function analyzeImageWithVision(imageBuffer, mime = 'image/jpeg') {
+async function analyzeImageWithVision(imageBuffer, mime = 'image/jpeg', prompt = SOURCE_VISION_PROMPT) {
   const model = cleanEnv(process.env.GROQ_VISION_MODEL) || 'meta-llama/llama-4-scout-17b-16e-instruct';
   const raw = await groqChat(
     [
       {
         role: 'user',
         content: [
-          { type: 'text', text: SOURCE_VISION_PROMPT },
+          { type: 'text', text: prompt },
           { type: 'image_url', image_url: { url: `data:${mime};base64,${imageBuffer.toString('base64')}` } }
         ]
       }
@@ -6323,20 +6333,261 @@ async function handleSourceCommand(jid, message, sender) {
 }
 
 
+// --- Xlens : analyse complète d'une image (œuvre, personnages, scène, texte) en croisant plusieurs moteurs
+// Gemini Vision (image envoyée en base64, sans hébergement) + Google Lens (SerpApi) + trace.moe (+ SauceNAO si la clé existe)
+// Variables : GEMINI_API_KEY, GEMINI_VISION_MODEL (défaut gemini-2.5-flash), SERPAPI_API_KEY. Sans clé Gemini : repli sur Groq Vision.
+
+async function geminiGenerate(parts, { maxTokens = 1800, json = true, timeout = 45000 } = {}) {
+  const model = cleanEnv(process.env.GEMINI_VISION_MODEL) || 'gemini-2.5-flash';
+  const generationConfig = { temperature: 0.2, maxOutputTokens: maxTokens };
+  if (json) generationConfig.responseMimeType = 'application/json';
+  if (/2\.5-flash/.test(model)) generationConfig.thinkingConfig = { thinkingBudget: 0 };
+
+  const res = await axios.post(
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+    { contents: [{ role: 'user', parts }], generationConfig },
+    { headers: { 'Content-Type': 'application/json', 'x-goog-api-key': CONFIG.geminiKey }, timeout }
+  );
+
+  const text = (res.data?.candidates?.[0]?.content?.parts || [])
+    .map(p => p.text || '')
+    .join('')
+    .trim();
+  if (!text) {
+    const why = res.data?.promptFeedback?.blockReason || res.data?.candidates?.[0]?.finishReason || 'inconnue';
+    throw new Error(`Gemini : réponse vide (${why})`);
+  }
+  return text;
+}
+
+function buildLensVisionPrompt(question = '') {
+  return `Analyse cette image envoyée dans un groupe WhatsApp. Réponds uniquement en JSON :
+{"type":"capture_anime|manga_manhwa|fanart|jeu|film_serie|photo_reelle|texte|autre","titre":"","personnages":[],"description":"","texte":"","explication":"","reponse":"","certitude":0}
+- "type" : capture_anime = image tirée d'un anime ; manga_manhwa = case de manga, manhwa ou webtoon ; fanart = dessin de fan ; jeu = jeu vidéo ; film_serie = film ou série ; photo_reelle = photo de personnes réelles ou de lieux réels ; texte = image surtout composée de texte (message, article, capture d'écran...) ; autre sinon.
+- "titre" : titre de l'œuvre SEULEMENT si tu le reconnais avec confiance, sinon "".
+- "personnages" : noms des personnages de FICTION que tu reconnais avec confiance, sinon [].
+- "description" : 2 à 3 phrases en français décrivant la scène (personnages, décor, action, ambiance, style graphique).
+- "texte" : transcription fidèle du texte visible (vide s'il n'y en a pas).
+- "explication" : si l'image contient du texte, explique son contenu en français simple en 2 à 4 phrases ; sinon "".
+- "reponse" : ${question ? `réponse précise et exacte à la question de l'utilisateur : « ${question} »` : 'laisse vide'}.
+- "certitude" : nombre de 0 à 100 sur l'identification de l'œuvre.
+Règles : n'invente rien, laisse "titre" vide si tu n'es pas sûr. N'identifie JAMAIS une personne réelle d'après son visage : décris seulement la scène, les vêtements, le lieu et le texte visible. Tu peux nommer des personnages de fiction (animé, manga, jeux, films d'animation).`;
+}
+
+async function analyzeImageWithGemini(imageBuffer, mime = 'image/jpeg', question = '') {
+  const prompt = buildLensVisionPrompt(question);
+
+  if (CONFIG.geminiKey) {
+    try {
+      const text = await geminiGenerate([
+        { text: prompt },
+        { inline_data: { mime_type: mime, data: imageBuffer.toString('base64') } }
+      ]);
+      const parsed = parseJsonLoose(text);
+      if (!parsed) throw new Error('Réponse Gemini illisible.');
+      return { ...parsed, engine: 'Gemini Vision' };
+    } catch (error) {
+      logger.warn(
+        { status: error?.response?.status, error: error?.message },
+        'Xlens : Gemini Vision indisponible, repli sur Groq Vision.'
+      );
+      if (!CONFIG.groqKey) throw error;
+    }
+  }
+
+  // Repli automatique sur Groq Vision (aussi utilisé quand GEMINI_API_KEY est absente)
+  const parsed = await analyzeImageWithVision(imageBuffer, mime, prompt);
+  return { ...parsed, engine: 'Groq Vision' };
+}
+
+// Déduit l'œuvre depuis les pages Google Lens (Groq, sinon Gemini)
+async function inferWorkForLens(matches) {
+  if (!matches?.length) return null;
+  if (CONFIG.groqKey) return inferWorkFromLens(matches);
+  if (!CONFIG.geminiKey) return null;
+
+  const list = matches.map((m, i) => `${i + 1}. ${m.title} (${m.source})`).join('\n');
+  const text = await geminiGenerate(
+    [
+      {
+        text: `Titres de pages web visuellement proches d'une image :\n${list}\n\nDéduis le titre de l'œuvre (animé, manga, manhwa/webtoon, jeu, film, série...) UNIQUEMENT si plusieurs résultats concordent. Ne nomme jamais une personne réelle. Réponds en JSON : {"titre":"","type":"","certitude":0}. Si rien n'est clair, laisse "titre" vide.`
+      }
+    ],
+    { maxTokens: 300, timeout: 25000 }
+  );
+  return parseJsonLoose(text);
+}
+
+function lensTitlesMatch(a, b) {
+  const na = normalizeLoose(a);
+  const nb = normalizeLoose(b);
+  if (!na || !nb) return false;
+  if (na === nb || na.includes(nb) || nb.includes(na)) return true;
+
+  const ta = new Set(significantTokens(a));
+  const tb = significantTokens(b);
+  if (!ta.size || !tb.length) return false;
+  const common = tb.filter(t => ta.has(t)).length;
+  return common / Math.min(ta.size, tb.length) >= 0.6;
+}
+
+function buildLensReply({ vision, lensMatches, lensWork, trace, sauce, question, engines, hint }) {
+  const topSauce = Array.isArray(sauce) && sauce.length ? sauce[0] : null;
+  const strongTrace = trace && trace.title && trace.similarity >= 0.92;
+  const sureSauce = topSauce && topSauce.title && topSauce.similarity >= 85;
+  const lensTitle = lensWork?.titre && Number(lensWork.certitude) >= 60 ? String(lensWork.titre) : '';
+  const visionTitle = vision?.titre && Number(vision.certitude) >= 50 ? String(vision.titre) : '';
+  const realPhoto = vision?.type === 'photo_reelle';
+
+  // Recoupement : chaque moteur vote pour un titre, on garde celui que le plus de moteurs confirment
+  const votes = [];
+  if (!realPhoto) {
+    if (strongTrace) votes.push({ source: 'trace.moe', title: trace.title });
+    if (sureSauce) votes.push({ source: 'SauceNAO', title: topSauce.title });
+    if (lensTitle) votes.push({ source: 'Google Lens', title: lensTitle });
+    if (visionTitle) votes.push({ source: vision.engine || 'Vision', title: visionTitle });
+  }
+
+  let best = null;
+  for (const vote of votes) {
+    const supporters = votes.filter(v => lensTitlesMatch(v.title, vote.title)).map(v => v.source);
+    if (!best || supporters.length > best.sources.length) best = { title: vote.title, sources: supporters };
+  }
+
+  const lines = ['🔎 *Xlens*', ''];
+
+  if (best) {
+    const confirmed = best.sources.length >= 2;
+    lines.push(`🎯 *Œuvre :* ${best.title}`);
+    lines.push(
+      confirmed
+        ? `✅ Recoupé par ${best.sources.join(' + ')}`
+        : `⚠️ Une seule source (${best.sources[0]}), à vérifier`
+    );
+    if (strongTrace && lensTitlesMatch(trace.title, best.title)) {
+      lines.push(
+        `🎬 *Épisode :* ${trace.episode ?? 'inconnu'}${trace.from !== null ? ` (vers ${formatMmSs(trace.from)})` : ''}`
+      );
+    }
+  } else if (!realPhoto) {
+    lines.push('🤔 Aucune source sûre trouvée pour cette image.');
+    const weak = trace && trace.title && trace.similarity >= 0.8 ? trace : null;
+    if (weak) lines.push(`💡 Piste faible : ${weak.title} (${Math.round(weak.similarity * 100)} %), à vérifier.`);
+    else if (topSauce && topSauce.title && topSauce.similarity >= 70) {
+      lines.push(`💡 Piste faible : ${topSauce.title} (${Math.round(topSauce.similarity)} %), à vérifier.`);
+    }
+  }
+
+  if (Array.isArray(vision?.personnages) && vision.personnages.length && !realPhoto) {
+    lines.push(`👤 *Personnage(s) :* ${vision.personnages.slice(0, 5).join(', ')}`);
+  }
+  if (vision?.description) lines.push('', `🖼️ *Scène :* ${String(vision.description).slice(0, 400)}`);
+  if (vision?.texte) lines.push('', `📝 *Texte :* ${String(vision.texte).slice(0, 500)}`);
+  if (vision?.explication) lines.push('', `🧠 *Explication :* ${String(vision.explication).slice(0, 600)}`);
+
+  if (question) {
+    lines.push('', `❓ *Ta question :* ${question}`);
+    lines.push(`💬 *Réponse :* ${vision?.reponse ? String(vision.reponse).slice(0, 600) : 'je n’ai pas trouvé de réponse fiable.'}`);
+  }
+
+  if (!realPhoto && Array.isArray(lensMatches) && lensMatches.length) {
+    const top = lensMatches.slice(0, 3).map(m => `• ${m.title}${m.source ? ` (${m.source})` : ''}`);
+    lines.push('', '🌐 *Pages similaires (Google Lens) :*', ...top);
+  }
+
+  lines.push('', `⚙️ ${engines}`);
+  if (hint) lines.push(hint);
+  lines.push('', SIGNATURE);
+  return lines.join('\n').replace(/\n{3,}/g, '\n\n');
+}
+
+async function handleLensCommand(jid, message, sender, args = '', bare = false) {
+  let media = null;
+  try {
+    media = await downloadTargetMediaBuffer(message, 'image');
+  } catch (error) {
+    logger.warn({ error: error?.message }, 'Xlens : image illisible.');
+  }
+
+  if (!media?.buffer) {
+    if (bare) return; // « lens » écrit sans X et sans image : on ignore
+    await sendReply(
+      jid,
+      '🔎 Réponds à une image avec Xlens (avec ou sans question), ou envoie l’image avec Xlens en légende.',
+      message
+    );
+    return;
+  }
+
+  if (insightOnCooldown(jid, sender, 'lens')) return;
+
+  await sendReply(jid, '🔎 Xlens : analyse en cours (Gemini Vision, Google Lens, trace.moe)...', message);
+
+  const prepared = await prepareImageForAnalysis(media.buffer);
+  if (!prepared) {
+    await sendReply(jid, '⚠️ Je n’arrive pas à lire cette image (format non pris en charge).', message);
+    return;
+  }
+
+  const question = String(args || '').trim().slice(0, 300);
+  const failed = [];
+  const warn = (name, error) => {
+    failed.push(name);
+    logger.warn({ error: error?.response?.status || error?.message }, `Xlens : ${name} indisponible.`);
+    return null;
+  };
+
+  // Tous les moteurs en parallèle
+  const [vision, lensMatches, trace, sauce] = await Promise.all([
+    analyzeImageWithGemini(prepared.buffer, prepared.mime, question).catch(e => warn('Vision', e)),
+    searchGoogleLens(prepared.buffer, prepared.mime).catch(e => warn('Google Lens', e)),
+    searchTraceMoe(prepared.buffer, prepared.mime).catch(e => warn('trace.moe', e)),
+    searchSauceNao(prepared.buffer, prepared.mime).catch(e => warn('SauceNAO', e))
+  ]);
+
+  const lensWork = lensMatches?.length ? await inferWorkForLens(lensMatches).catch(e => warn('analyse Lens', e)) : null;
+
+  const used = [];
+  if (vision) used.push(vision.engine || 'Vision');
+  if (lensMatches) used.push('Google Lens');
+  if (trace) used.push('trace.moe');
+  if (sauce) used.push('SauceNAO');
+  const engines = used.length ? `Moteurs : ${used.join(', ')}` : 'Aucun moteur n’a répondu';
+
+  const hint =
+    isOwnerMessage(message) && (!CONFIG.geminiKey || !CONFIG.serpApiKey)
+      ? `ℹ️ Pour de meilleurs résultats, ajoute ${[!CONFIG.geminiKey && 'GEMINI_API_KEY', !CONFIG.serpApiKey && 'SERPAPI_API_KEY'].filter(Boolean).join(' et ')} dans tes variables.`
+      : '';
+
+  if (!vision && !lensMatches && !trace && !sauce) {
+    await sendReply(jid, `🤔 Xlens : aucun moteur n’a pu analyser cette image pour le moment.\n${hint}`.trim(), message);
+    return;
+  }
+
+  await sendReply(jid, buildLensReply({ vision, lensMatches, lensWork, trace, sauce, question, engines, hint }), message);
+}
+
 // --- Xvoix : voix féminine naturelle (style fille d'animé), pauses entre les phrases, chant léger
 // Voix neuronale Microsoft (paquet npm « msedge-tts »). S'il n'est pas installé, repli sur la voix Google.
 // Réglages possibles dans les variables : VOICE_NAME, VOICE_PITCH_HZ (défaut 10), VOICE_RATE_PCT (défaut 4)
 const voiceReplyChats = new Set();
 
+function envNumber(value, fallback) {
+  const raw = cleanEnv(value);
+  const n = Number(raw);
+  return raw && Number.isFinite(n) ? n : fallback;
+}
+
+// Voix d'assistante posée et mature : Denise (claire et sûre d'elle), un peu plus lente, sans aigu forcé
 const VOICE_CONFIG = {
   names: [
     cleanEnv(process.env.VOICE_NAME),
-    'fr-FR-VivienneMultilingualNeural',
     'fr-FR-DeniseNeural',
+    'fr-FR-VivienneMultilingualNeural',
     'fr-FR-EloiseNeural'
   ].filter(Boolean),
-  pitch: Number(cleanEnv(process.env.VOICE_PITCH_HZ)) || 8,
-  rate: Number(cleanEnv(process.env.VOICE_RATE_PCT)) || 3,
+  pitch: envNumber(process.env.VOICE_PITCH_HZ, 0),
+  rate: envNumber(process.env.VOICE_RATE_PCT, -4),
   maxChars: 650,
   maxSegments: 8
 };
@@ -6450,21 +6701,21 @@ function splitSpeechSegments(text, { sing = false } = {}) {
     chars += piece.length;
 
     const end = piece.slice(-1);
-    let pause = 360;
+    let pause = 420;
     let pitch = VOICE_CONFIG.pitch;
     let rate = VOICE_CONFIG.rate;
-    if (end === '.') pause = 460;
+    if (end === '.') pause = 540;
     else if (end === '!') {
-      pause = 380;
-      pitch += 6;
-      rate += 6;
+      pause = 460;
+      pitch += 2;
+      rate += 2;
     } else if (end === '?') {
-      pause = 420;
-      pitch += 4;
+      pause = 500;
+      pitch += 2;
     } else if (end === '…' || /\.{3}$/.test(piece)) {
-      pause = 650;
-      rate -= 8;
-    } else if (/[,;:]$/.test(piece)) pause = 230;
+      pause = 720;
+      rate -= 6;
+    } else if (/[,;:]$/.test(piece)) pause = 270;
 
     segments.push({ text: piece, pause, pitch, rate });
   }
@@ -6725,7 +6976,7 @@ async function handleAICommand(jid, message, sender, command, args) {
     return true;
   }
 
-  if (command === 'chat') {
+  if (command === 'chat' || command === 'ai' || command === 'ia') {
     try {
       const live = await tryAnswerClockOrWeather(args);
       if (live) {
@@ -9357,7 +9608,7 @@ const KNOWN_COMMANDS = new Set([
   'img', 'play', 'video', 's', 'v', 'xi', 'reveal',
   'tag', 'tagall', 'htag', 'hidetag', 'onlyadmin', 'kick', 'add', 'annonce', 'clear',
   'on', 'off', 'restart', 'upt', 'menu', 'models',
-  'start', 'recap', 'tab', 'end', 'kayon', 'kayoff', 'resume', 'source', 'voix', 'firewall', 'block', 'unblock'
+  'start', 'recap', 'tab', 'end', 'kayon', 'kayoff', 'resume', 'source', 'lens', 'voix', 'firewall', 'block', 'unblock'
 ]);
 
 const COMMAND_ALIASES = { bloquer: 'block', debloquer: 'unblock', parefeu: 'firewall', antiban: 'firewall', ban: 'kick', spy: 'syp', synopsis: 'syp', sypnosis: 'syp', i: 'xi' };
@@ -9429,8 +9680,13 @@ async function processCommand(message) {
         }
         if (CONFIG.groqKey) {
           const cleanPrompt = text.replace(/^sitri[- ]?nel[\s,:-]*/i, '').trim() || 'Salut Sitri-Nel !';
-          const voiceIntent = detectVoiceIntent(cleanPrompt);
-          if (voiceIntent) {
+          // Heure, date et météo : réponse instantanée, sans passer par l'IA
+          const liveAnswer = await tryAnswerClockOrWeather(cleanPrompt).catch(() => null);
+          const voiceIntent = liveAnswer ? null : detectVoiceIntent(cleanPrompt);
+          if (liveAnswer) {
+            if (voiceReplyChats.has(jid)) await sendVoiceReply(jid, liveAnswer, message);
+            else await sendReply(jid, liveAnswer, message);
+          } else if (voiceIntent) {
             await handleVoiceIntent(jid, message, sender, cleanPrompt, voiceIntent);
           } else if (voiceReplyChats.has(jid)) {
             const rawReply = await askGroq(cleanPrompt, jid, {
@@ -9576,6 +9832,11 @@ async function processCommand(message) {
 
   if (command === 'source') {
     await handleSourceCommand(jid, message, sender);
+    return;
+  }
+
+  if (command === 'lens') {
+    await handleLensCommand(jid, message, sender, args, Boolean(parsed.bare));
     return;
   }
 
