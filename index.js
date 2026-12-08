@@ -9837,6 +9837,32 @@ async function releaseInstanceLock() {
   }
 }
 
+// Réinitialisation de la session WhatsApp : ajoute la variable RESET_SESSION (par ex. 1, puis 2 la fois suivante).
+// Le bot efface l'ancienne session UNE SEULE FOIS pour cette valeur, puis demande un nouveau jumelage.
+async function applySessionResetRequest() {
+  const requested = cleanEnv(process.env.RESET_SESSION);
+  if (!requested) return;
+
+  try {
+    const res = await executeDbWithRetry({
+      sql: "SELECT value FROM bot_flags WHERE key = 'session_reset'",
+      args: []
+    });
+    if (String(res.rows?.[0]?.value || '') === requested) return;
+
+    logger.warn(`RESET_SESSION=${requested} : effacement de l'ancienne session WhatsApp.`);
+    await clearAuthState();
+
+    await executeDbWithRetry({
+      sql: `INSERT INTO bot_flags (key, value) VALUES ('session_reset', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      args: [requested]
+    });
+  } catch (error) {
+    logger.error({ error: error?.message }, 'RESET_SESSION : échec.');
+  }
+}
+
 // ------------------------------------------------------------
 // 27. CONNEXION WHATSAPP : PAIRING CODE ET RECONNEXION
 // ------------------------------------------------------------
@@ -9961,6 +9987,7 @@ async function startBot() {
     logger.info('Initialisation de Sitri-Nel...');
 
     await initDatabase();
+    await applySessionResetRequest();
 
     const { state, saveCreds } = USE_TURSO
       ? await useDatabaseAuthState()
