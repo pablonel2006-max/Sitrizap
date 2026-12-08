@@ -99,6 +99,8 @@ const CONFIG = {
   ownerNumbers: readOwnerNumbers(),
   groqKey: cleanEnv(process.env.GROQ_API_KEY),
   groqModel: cleanEnv(process.env.GROQ_MODEL) || 'llama-3.3-70b-versatile',
+  geminiKey: cleanEnv(process.env.GEMINI_API_KEY),
+  geminiVisionModel: cleanEnv(process.env.GEMINI_VISION_MODEL) || 'gemini-2.5-flash',
   tursoUrl: cleanEnv(process.env.TURSO_DATABASE_URL),
   tursoToken: cleanEnv(process.env.TURSO_AUTH_TOKEN),
   serpApiKey: cleanEnv(process.env.SERPAPI_API_KEY || process.env.SERPAPI_KEY),
@@ -1873,6 +1875,12 @@ async function askGroq(prompt, chatJid, options = {}) {
 
 async function askXaiWithSerpApi(prompt, chatJid, options = {}) {
   const queryText = String(options.factQuery || prompt || '').trim();
+
+  const instantClockOrWeather = await tryAnswerClockOrWeather(queryText);
+  if (instantClockOrWeather) {
+    return `${instantClockOrWeather}\n\n${SIGNATURE}`;
+  }
+
   let serpSummary = '';
 
   if (CONFIG.serpApiKey && queryText) {
@@ -6163,6 +6171,153 @@ async function analyzeImageWithVision(imageBuffer, mime = 'image/jpeg') {
   return parsed;
 }
 
+const XLENS_PROMPT = `Tu es le moteur visuel Xlens de Sitri-Nel (équivalent Google Lens intelligent).
+Analyse cette image avec précision et réponds UNIQUEMENT en JSON valide :
+{"type":"capture_anime|manga_manhwa|fanart|jeu|film_serie|objet_lieu|texte|autre","titre":"","personnages":[],"description":"","details":"","texte":"","explication":"","certitude":0}
+- "type" : catégorie la plus exacte de l'image.
+- "titre" : nom de l'œuvre (animé, manga, manhwa/webtoon, jeu, film, série) ou du sujet principal identifié avec certitude, sinon "".
+- "personnages" : liste des personnages reconnus avec confiance, sinon [].
+- "description" : description claire et précise en français (2 à 3 phrases).
+- "details" : contexte utile (arc, épisode/chapitre probable, style artistique, origine, marque ou lieu).
+- "texte" : transcription fidèle de tout texte visible sur l'image (sinon "").
+- "explication" : traduction ou explication claire en français si l'image contient du texte, un problème ou un schéma (sinon "").
+- "certitude" : score de 0 à 100.
+Règle absolue : n'invente jamais un titre si tu n'es pas sûr.`;
+
+async function analyzeImageWithGemini(imageBuffer, mime = 'image/jpeg', customQuestion = '') {
+  if (!CONFIG.geminiKey) return null;
+
+  const model = CONFIG.geminiVisionModel || 'gemini-2.5-flash';
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(CONFIG.geminiKey)}`;
+
+  const promptText = customQuestion
+    ? `${XLENS_PROMPT}\n\nQuestion spécifique de l'utilisateur sur cette image : ${customQuestion}`
+    : XLENS_PROMPT;
+
+  const res = await axios.post(
+    endpoint,
+    {
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { text: promptText },
+            {
+              inline_data: {
+                mime_type: mime,
+                data: imageBuffer.toString('base64')
+              }
+            }
+          ]
+        }
+      ],
+      generationConfig: {
+        temperature: 0.2,
+        maxOutputTokens: 1000,
+        responseMimeType: 'application/json'
+      }
+    },
+    { timeout: 45000 }
+  );
+
+  const rawText =
+    res.data?.candidates?.[0]?.content?.parts
+      ?.map(part => part.text || '')
+      .join('\n') || '';
+
+  const parsed = parseJsonLoose(rawText);
+  if (!parsed) throw new Error('Réponse Gemini Vision illisible.');
+  return parsed;
+}
+
+async function handleLensCommand(jid, message, sender, argText = '') {
+  if (insightOnCooldown(jid, sender, 'xlens')) return;
+
+  let media = null;
+  try {
+    media = await downloadTargetMediaBuffer(message, 'image');
+  } catch (error) {
+    logger.warn({ error: error?.message }, 'Xlens : image illisible.');
+  }
+
+  if (!media?.buffer) {
+    await sendReply(
+      jid,
+      '🔍 Réponds à une image avec *Xlens* (ou envoie une image avec *Xlens* en légende, suivi d’une question si tu veux).',
+      message
+    );
+    return;
+  }
+
+  await sendReply(jid, '🔍 Analyse visuelle *Xlens* (Gemini + Google Lens) en cours...', message);
+
+  const prepared = await prepareImageForAnalysis(media.buffer);
+  if (!prepared) {
+    await sendReply(jid, '⚠️ Format d’image non pris en charge.', message);
+    return;
+  }
+
+  const warn = (name, error) => {
+    logger.warn({ error: error?.response?.status || error?.message }, `Xlens : ${name} indisponible.`);
+    return null;
+  };
+
+  const [geminiVision, lensMatches, trace] = await Promise.all([
+    CONFIG.geminiKey
+      ? analyzeImageWithGemini(prepared.buffer, prepared.mime, argText).catch(e => warn('Gemini Vision', e))
+      : CONFIG.groqKey
+        ? analyzeImageWithVision(prepared.buffer, prepared.mime).catch(e => warn('Groq Vision', e))
+        : null,
+    searchGoogleLens(prepared.buffer, prepared.mime).catch(e => warn('SerpApi Google Lens', e)),
+    searchTraceMoe(prepared.buffer, prepared.mime).catch(e => warn('trace.moe', e))
+  ]);
+
+  const lensDeduction = await inferWorkFromLens(lensMatches).catch(e => warn('inférence Lens', e));
+  const lines = ['🔍 *Résultat Xlens*'];
+
+  if (trace && trace.title && trace.similarity >= 0.9) {
+    lines.push(`📺 *Animé exact :* ${trace.title} (Ép. ${trace.episode ?? '?'} à ${formatMmSs(trace.from)} — ${Math.round(trace.similarity * 100)} %)`);
+  }
+
+  if (geminiVision) {
+    if (geminiVision.titre) {
+      lines.push(`🎯 *Identification :* *${geminiVision.titre}* (${geminiVision.certitude || 0} %)`);
+    }
+    if (Array.isArray(geminiVision.personnages) && geminiVision.personnages.length) {
+      lines.push(`👤 *Personnage(s) :* ${geminiVision.personnages.slice(0, 5).join(', ')}`);
+    }
+    if (geminiVision.description) {
+      lines.push('', `🖼️ *Analyse :* ${String(geminiVision.description).trim()}`);
+    }
+    if (geminiVision.details) {
+      lines.push(`📌 *Détails :* ${String(geminiVision.details).trim()}`);
+    }
+    if (geminiVision.texte) {
+      lines.push('', `📝 *Texte détecté :* ${String(geminiVision.texte).slice(0, 600)}`);
+    }
+    if (geminiVision.explication) {
+      lines.push('', `🧠 *Explication :* ${String(geminiVision.explication).slice(0, 800)}`);
+    }
+  }
+
+  if (lensDeduction?.titre && Number(lensDeduction.certitude) >= 60) {
+    lines.push('', `🌐 *Confirmation Google Lens :* *${lensDeduction.titre}*`);
+  } else if (Array.isArray(lensMatches) && lensMatches.length) {
+    const topLinks = lensMatches
+      .slice(0, 3)
+      .map(m => `• ${m.title}${m.source ? ` _(${m.source})_` : ''}`)
+      .join('\n');
+    lines.push('', '🌐 *Correspondances visuelles web :*', topLinks);
+  }
+
+  if (!geminiVision && !lensMatches?.length && !(trace && trace.similarity >= 0.9)) {
+    lines.push('⚠️ Aucune correspondance trouvée. Vérifie que `GEMINI_API_KEY` ou `SERPAPI_API_KEY` est bien configurée.');
+  }
+
+  lines.push('', SIGNATURE);
+  await sendReply(jid, lines.join('\n'), message);
+}
+
 function buildSourceReply({ trace, sauce, lens, vision, hint }) {
   const lines = [];
   const strongTrace = trace && trace.title && trace.similarity >= 0.92;
@@ -9735,6 +9890,11 @@ async function processCommand(message) {
 
   if (command === 'play' || command === 'video') {
     await handlePlayOrVideoCommand(jid, message, command, args);
+    return;
+  }
+
+  if (command === 'xlens' || command === 'lens') {
+    await handleLensCommand(jid, message, sender, args);
     return;
   }
 
