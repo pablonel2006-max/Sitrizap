@@ -5468,7 +5468,7 @@ async function multimediaNotIntegrated(jid, message, command) {
 // ------------------------------------------------------------
 
 function parseCommand(text = '') {
-  const match = String(text).trim().match(/^x([a-z]+)(?:[\s-]+([\s\S]*))?$/i);
+  const match = String(text).trim().match(/^x(\p{L}+)(?:[\s-]+([\s\S]*))?$/iu);
 
   // « lens » écrit sans X : accepté (le traitement ignore le message s'il n'y a aucune image)
   if (!match) {
@@ -5477,7 +5477,8 @@ function parseCommand(text = '') {
   }
 
   return {
-    command: match[1].toLowerCase(),
+    // Les accents sont ignorés : « Xrésumé », « Xrésume » et « Xresume » sont la même commande
+    command: match[1].normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase(),
     args: (match[2] || '').trim()
   };
 }
@@ -5942,8 +5943,8 @@ async function handleResumeCommand(jid, message, sender, args) {
     await sendReply(jid, '📝 Xresume fonctionne dans un groupe : je résume ce qui s’y est dit.', message);
     return;
   }
-  if (!CONFIG.groqKey) {
-    await sendReply(jid, '⚠️ Le résumé a besoin de la clé Groq, qui est absente.', message);
+  if (!CONFIG.groqKey && !CONFIG.geminiKey) {
+    await sendReply(jid, '⚠️ Le résumé a besoin d’une clé Groq ou Gemini, et aucune n’est configurée.', message);
     return;
   }
   if (insightOnCooldown(jid, sender, 'resume')) return;
@@ -5963,7 +5964,7 @@ async function handleResumeCommand(jid, message, sender, args) {
   const transcript = lines.map(l => `${l.name} : ${l.text}`).join('\n');
 
   try {
-    const summary = await groqChat(
+    const resumeMessages =
       [
         {
           role: 'system',
@@ -5983,9 +5984,23 @@ Fais un résumé pour quelqu'un qui revient après une absence, avec un ton natu
 • Qui a le plus parlé (3 noms maximum)
 Règles : n'invente rien ; paraphrase, ne recopie pas de messages entiers ; n'écris aucun numéro de téléphone ; pas de titres, uniquement des puces « • » ; reste sous 1200 caractères.`
         }
-      ],
-      { maxTokens: 700, temperature: 0.4 }
-    );
+      ];
+
+    let summary = '';
+    if (CONFIG.groqKey) {
+      try {
+        summary = await groqChat(resumeMessages, { maxTokens: 700, temperature: 0.4 });
+      } catch (error) {
+        logger.warn({ error: describeApiError(error) }, 'Xresume : Groq indisponible.');
+      }
+    }
+    if (!summary && CONFIG.geminiKey) {
+      summary = await geminiGenerate([{ text: resumeMessages.map(m => m.content).join('\n\n') }], {
+        json: false,
+        maxTokens: 900,
+        temperature: 0.4
+      });
+    }
 
     if (!summary) throw new Error('Résumé vide.');
 
@@ -6072,19 +6087,47 @@ async function searchSauceNao(imageBuffer, mime = 'image/jpeg') {
 
 // Hébergement temporaire (1 h) : nécessaire pour envoyer l'image à Google Lens
 async function uploadTempImage(imageBuffer, mime = 'image/jpeg') {
-  const form = new FormData();
-  form.append('reqtype', 'fileupload');
-  form.append('time', '1h');
-  form.append('fileToUpload', new Blob([imageBuffer], { type: mime }), mime === 'image/png' ? 'image.png' : 'image.jpg');
+  const fileName = mime === 'image/png' ? 'image.png' : 'image.jpg';
 
-  const res = await fetch('https://litterbox.catbox.moe/resources/internals/api.php', {
-    method: 'POST',
-    body: form,
-    signal: AbortSignal.timeout(30000)
-  });
-  const url = (await res.text()).trim();
-  if (!res.ok || !/^https?:\/\//i.test(url)) throw new Error('Hébergement temporaire indisponible.');
-  return url;
+  const attempts = [
+    async () => {
+      const form = new FormData();
+      form.append('reqtype', 'fileupload');
+      form.append('time', '1h');
+      form.append('fileToUpload', new Blob([imageBuffer], { type: mime }), fileName);
+      const res = await fetch('https://litterbox.catbox.moe/resources/internals/api.php', {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(30000)
+      });
+      const url = (await res.text()).trim();
+      if (!res.ok || !/^https?:\/\//i.test(url)) throw new Error('Litterbox indisponible.');
+      return url;
+    },
+    async () => {
+      const form = new FormData();
+      form.append('file', new Blob([imageBuffer], { type: mime }), fileName);
+      const res = await fetch('https://tmpfiles.org/api/v1/upload', {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(30000)
+      });
+      const data = await res.json();
+      const link = String(data?.data?.url || '');
+      if (!res.ok || !/^https?:\/\//i.test(link)) throw new Error('tmpfiles indisponible.');
+      return link.replace(/^http:/, 'https:').replace('tmpfiles.org/', 'tmpfiles.org/dl/');
+    }
+  ];
+
+  let lastError = null;
+  for (const attempt of attempts) {
+    try {
+      return await attempt();
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError || new Error('Hébergement temporaire indisponible.');
 }
 
 // Google Lens (via SerpAPI : SERPAPI_KEY, 100 recherches gratuites par mois)
@@ -6337,27 +6380,49 @@ async function handleSourceCommand(jid, message, sender) {
 // Gemini Vision (image envoyée en base64, sans hébergement) + Google Lens (SerpApi) + trace.moe (+ SauceNAO si la clé existe)
 // Variables : GEMINI_API_KEY, GEMINI_VISION_MODEL (défaut gemini-2.5-flash), SERPAPI_API_KEY. Sans clé Gemini : repli sur Groq Vision.
 
-async function geminiGenerate(parts, { maxTokens = 1800, json = true, timeout = 45000 } = {}) {
-  const model = cleanEnv(process.env.GEMINI_VISION_MODEL) || 'gemini-2.5-flash';
-  const generationConfig = { temperature: 0.2, maxOutputTokens: maxTokens };
-  if (json) generationConfig.responseMimeType = 'application/json';
-  if (/2\.5-flash/.test(model)) generationConfig.thinkingConfig = { thinkingBudget: 0 };
+// Message d'erreur lisible pour une API (code HTTP + détail)
+function describeApiError(error) {
+  const status = error?.response?.status;
+  const raw = error?.response?.data?.error;
+  const detail = typeof raw === 'string' ? raw : raw?.message || error?.message || 'erreur';
+  return `${status ? `${status} ` : ''}${String(detail).replace(/\s+/g, ' ').slice(0, 110)}`;
+}
 
-  const res = await axios.post(
-    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-    { contents: [{ role: 'user', parts }], generationConfig },
-    { headers: { 'Content-Type': 'application/json', 'x-goog-api-key': CONFIG.geminiKey }, timeout }
-  );
+// Essaie plusieurs modèles Gemini : celui de GEMINI_VISION_MODEL, puis des modèles de secours (quotas séparés)
+async function geminiGenerate(parts, { maxTokens = 1800, json = true, timeout = 45000, temperature = 0.2 } = {}) {
+  const models = [
+    ...new Set([cleanEnv(process.env.GEMINI_VISION_MODEL), 'gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-flash-latest'])
+  ].filter(Boolean);
+  let lastError = null;
 
-  const text = (res.data?.candidates?.[0]?.content?.parts || [])
-    .map(p => p.text || '')
-    .join('')
-    .trim();
-  if (!text) {
-    const why = res.data?.promptFeedback?.blockReason || res.data?.candidates?.[0]?.finishReason || 'inconnue';
-    throw new Error(`Gemini : réponse vide (${why})`);
+  for (const model of models) {
+    try {
+      const generationConfig = { temperature, maxOutputTokens: maxTokens };
+      if (json) generationConfig.responseMimeType = 'application/json';
+      if (/2\.5-flash/.test(model)) generationConfig.thinkingConfig = { thinkingBudget: 0 };
+
+      const res = await axios.post(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+        { contents: [{ role: 'user', parts }], generationConfig },
+        { headers: { 'Content-Type': 'application/json', 'x-goog-api-key': CONFIG.geminiKey }, timeout }
+      );
+
+      const text = (res.data?.candidates?.[0]?.content?.parts || [])
+        .map(p => p.text || '')
+        .join('')
+        .trim();
+      if (!text) {
+        const why = res.data?.promptFeedback?.blockReason || res.data?.candidates?.[0]?.finishReason || 'inconnue';
+        throw new Error(`Gemini : réponse vide (${why})`);
+      }
+      return text;
+    } catch (error) {
+      lastError = error;
+      const status = error?.response?.status;
+      if (status === 401 || status === 403) break; // clé refusée : inutile d'essayer un autre modèle
+    }
   }
-  return text;
+  throw lastError || new Error('Gemini indisponible.');
 }
 
 function buildLensVisionPrompt(question = '') {
@@ -6431,7 +6496,7 @@ function lensTitlesMatch(a, b) {
   return common / Math.min(ta.size, tb.length) >= 0.6;
 }
 
-function buildLensReply({ vision, lensMatches, lensWork, trace, sauce, question, engines, hint }) {
+function buildLensReply({ vision, lensMatches, lensWork, trace, sauce, question, engines, hint, problems = [] }) {
   const topSauce = Array.isArray(sauce) && sauce.length ? sauce[0] : null;
   const strongTrace = trace && trace.title && trace.similarity >= 0.92;
   const sureSauce = topSauce && topSauce.title && topSauce.similarity >= 85;
@@ -6495,7 +6560,10 @@ function buildLensReply({ vision, lensMatches, lensWork, trace, sauce, question,
     lines.push('', '🌐 *Pages similaires (Google Lens) :*', ...top);
   }
 
+  if (!vision) lines.push('', '🖼️ Description indisponible pour le moment (l’analyse par IA n’a pas répondu).');
+
   lines.push('', `⚙️ ${engines}`);
+  if (problems.length) lines.push(`⚠️ Indisponible : ${problems.join(' • ')}`);
   if (hint) lines.push(hint);
   lines.push('', SIGNATURE);
   return lines.join('\n').replace(/\n{3,}/g, '\n\n');
@@ -6532,8 +6600,8 @@ async function handleLensCommand(jid, message, sender, args = '', bare = false) 
   const question = String(args || '').trim().slice(0, 300);
   const failed = [];
   const warn = (name, error) => {
-    failed.push(name);
-    logger.warn({ error: error?.response?.status || error?.message }, `Xlens : ${name} indisponible.`);
+    failed.push(`${name} (${describeApiError(error)})`);
+    logger.warn({ error: describeApiError(error) }, `Xlens : ${name} indisponible.`);
     return null;
   };
 
@@ -6564,7 +6632,9 @@ async function handleLensCommand(jid, message, sender, args = '', bare = false) 
     return;
   }
 
-  await sendReply(jid, buildLensReply({ vision, lensMatches, lensWork, trace, sauce, question, engines, hint }), message);
+  // Les raisons des pannes ne sont montrées qu'au créateur
+  const problems = isOwnerMessage(message) ? failed : [];
+  await sendReply(jid, buildLensReply({ vision, lensMatches, lensWork, trace, sauce, question, engines, hint, problems }), message);
 }
 
 // --- Xvoix : voix féminine naturelle (style fille d'animé), pauses entre les phrases, chant léger
@@ -6586,8 +6656,8 @@ const VOICE_CONFIG = {
     'fr-FR-VivienneMultilingualNeural',
     'fr-FR-EloiseNeural'
   ].filter(Boolean),
-  pitch: envNumber(process.env.VOICE_PITCH_HZ, 0),
-  rate: envNumber(process.env.VOICE_RATE_PCT, -4),
+  pitch: envNumber(process.env.VOICE_PITCH_HZ, -3),
+  rate: envNumber(process.env.VOICE_RATE_PCT, -3),
   maxChars: 650,
   maxSegments: 8
 };
@@ -6748,6 +6818,7 @@ async function readAudioStream(result) {
 }
 
 let edgeTtsUnavailable = false;
+let lastVoiceEngine = 'aucun vocal envoyé depuis le démarrage';
 
 async function synthesizeEdgeSegment(text, prosody) {
   if (edgeTtsUnavailable) return null;
@@ -6771,7 +6842,10 @@ async function synthesizeEdgeSegment(text, prosody) {
       try {
         tts.close?.();
       } catch {}
-      if (audio && audio.length > 500) return audio;
+      if (audio && audio.length > 500) {
+        lastVoiceEngine = `voix neuronale Microsoft (${voice})`;
+        return audio;
+      }
     } catch (error) {
       logger.warn({ error: error?.message, voice }, 'Xvoix : voix Edge indisponible, essai suivant.');
     }
@@ -6788,6 +6862,9 @@ async function synthesizeSegment(segment) {
   if (edge) return edge;
 
   // Repli : voix Google (moins naturelle)
+  lastVoiceEngine = edgeTtsUnavailable
+    ? 'voix Google de repli (le paquet msedge-tts n’est pas installé)'
+    : 'voix Google de repli (voix Microsoft indisponible)';
   const url = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(segment.text.slice(0, 190))}&tl=fr&client=tw-ob`;
   const res = await axios.get(url, {
     responseType: 'arraybuffer',
@@ -6822,7 +6899,11 @@ async function assembleVoiceNote(parts) {
           `[${i}:a]aresample=24000,aformat=channel_layouts=mono,apad=pad_dur=${(Math.max(0, p.pauseMs) / 1000).toFixed(2)}[a${i}]`
       )
       .join(';');
-    const concat = `${parts.map((_, i) => `[a${i}]`).join('')}concat=n=${parts.length}:v=0:a=1[out]`;
+    const fx =
+      cleanEnv(process.env.VOICE_FX) === '0'
+        ? 'anull'
+        : 'highpass=f=70,equalizer=f=170:t=q:w=1.2:g=4,equalizer=f=3000:t=q:w=1:g=1.5,acompressor=threshold=-20dB:ratio=3:attack=5:release=80:makeup=2,loudnorm=I=-14:TP=-1.5:LRA=9,aresample=24000';
+    const concat = `${parts.map((_, i) => `[a${i}]`).join('')}concat=n=${parts.length}:v=0:a=1[cat];[cat]${fx}[out]`;
 
     await run(
       ffmpegBin,
@@ -6850,6 +6931,17 @@ async function assembleVoiceNote(parts) {
     return ogg.length ? ogg : null;
   } finally {
     for (const p of [...inPaths, outPath]) fs.promises.unlink(p).catch(() => {});
+  }
+}
+
+// Réaction discrète (emoji) sous un message
+async function reactToMessage(jid, message, emoji) {
+  try {
+    await sock.sendMessage(jid, { react: { text: emoji, key: message.key } });
+    return true;
+  } catch (error) {
+    logger.warn({ error: error?.message }, 'Réaction impossible.');
+    return false;
   }
 }
 
@@ -8320,10 +8412,11 @@ function bankQuestionTexts(category, level) {
   return bank.map(row => (category === 'multivers' ? row[1] : row[0]));
 }
 
-// Choisit EXACTEMENT le nombre de questions demandé, sans aucune attente :
-// banque vérifiée à la main d'abord, puis questions de la réserve (générées et relues par l'IA en arrière-plan).
-// Questions jamais posées en priorité ; une seule question par univers pour Multivers.
-async function prepareBankQuizQuestions(session) {
+// Choisit EXACTEMENT le nombre de questions demandé :
+// 1) banque vérifiée à la main  2) réserve générée et relue par l'IA en arrière-plan
+// 3) si trop de questions déjà posées, génération en direct de questions INÉDITES (45 s maximum)
+// Une seule question par univers pour Multivers.
+async function prepareBankQuizQuestions(session, notify = null) {
   const category = session.category;
   const level = session.level || 'moyen';
   const bank = (category === 'multivers' ? QUIZ_BANK_MULTIVERS : QUIZ_BANK_CG)[level] || [];
@@ -8333,286 +8426,365 @@ async function prepareBankQuizQuestions(session) {
 
   const fromBank = bank.map(row => buildBankQuestion(category, row));
   const fromReserve = [];
-  const reserveRows = quizAiDisabled() ? [] : await quizReserveRows(category, level);
-  for (const row of reserveRows) {
-    try {
-      const q = JSON.parse(String(row.payload));
-      if (q?.question && q?.answer) fromReserve.push(q);
-    } catch {}
+  if (!quizAiDisabled()) {
+    for (const row of await quizReserveRows(category, level)) {
+      try {
+        const q = JSON.parse(String(row.payload));
+        if (q?.question && q?.answer) fromReserve.push(q);
+      } catch {}
+    }
   }
 
   const isFresh = q => !history.keys.has(`q:${normalizeLoose(q.question)}`);
-  const ordered = [
+
+  const build = extra => [
+    ...extra,
     ...shuffleInPlace(fromBank.filter(isFresh)),
     ...shuffleInPlace(fromReserve.filter(isFresh)),
     ...shuffleInPlace(fromBank.filter(q => !isFresh(q))),
     ...shuffleInPlace(fromReserve.filter(q => !isFresh(q)))
   ];
 
-  const picked = [];
-  const usedUnivers = new Set();
-  const usedAnswers = new Set();
-  const usedQuestions = new Set();
+  const pick = candidates => {
+    const picked = [];
+    const usedUnivers = new Set();
+    const usedAnswers = new Set();
+    const usedQuestions = new Set();
 
-  for (const q of ordered) {
-    if (picked.length >= session.total) break;
-    const topic = normalizeLoose(q.univers || '');
-    const answerKey = normalizeLoose(q.answer);
-    const questionKey = normalizeLoose(q.question);
-    if (category === 'multivers' && topic && usedUnivers.has(topic)) continue;
-    if (usedAnswers.has(answerKey) || usedQuestions.has(questionKey)) continue;
-    usedUnivers.add(topic);
-    usedAnswers.add(answerKey);
-    usedQuestions.add(questionKey);
-    picked.push(q);
+    for (const q of candidates) {
+      if (picked.length >= session.total) break;
+      const topic = normalizeLoose(q.univers || '');
+      const answerKey = normalizeLoose(q.answer);
+      const questionKey = normalizeLoose(q.question);
+      if (category === 'multivers' && topic && usedUnivers.has(topic)) continue;
+      if (usedAnswers.has(answerKey) || usedQuestions.has(questionKey)) continue;
+      usedUnivers.add(topic);
+      usedAnswers.add(answerKey);
+      usedQuestions.add(questionKey);
+      picked.push(q);
+    }
+    return picked;
+  };
+
+  let picked = pick(build([]));
+  const freshCount = picked.filter(isFresh).length;
+
+  if (freshCount < session.total && !quizAiDisabled()) {
+    const missing = session.total - freshCount;
+    if (notify) {
+      await notify(`⏳ Je prépare ${missing} question${missing > 1 ? 's' : ''} inédite${missing > 1 ? 's' : ''}, un instant...`);
+    }
+
+    quizLiveGenerations++;
+    try {
+      const live = await generateTextQuizQuestions(category, missing, level, null, {
+        budgetMs: 45000,
+        exclude: [...fromBank, ...fromReserve].map(q => q.question)
+      });
+      if (live.length) picked = pick(build(live));
+    } catch (error) {
+      logger.warn({ error: error?.message }, 'Quiz : génération en direct impossible, questions déjà posées réutilisées.');
+    } finally {
+      quizLiveGenerations--;
+    }
   }
 
   return shuffleInPlace(picked);
 }
 
-// Relecture : on écarte les questions douteuses, ambiguës, fausses ou hors niveau.
-// Une question non validée est ÉCARTÉE (jamais posée "au cas où").
-async function verifyQuizQuestions(list, level = 'moyen', category = 'multivers') {
-  if (!list.length) return list;
+// ─── QUESTIONS GÉNÉRÉES PAR L'IA : génération + double relecture ───
+// Gemini écrit les questions (Groq en secours). Une AUTRE IA y répond à l'aveugle, puis un juge vérifie :
+// réponse exacte, question claire, bon univers, bon niveau. Tout ce qui est douteux est jeté.
 
-  const levelRule = quizLevelInstruction(category, level);
+const QUIZ_MULTIVERS_UNIVERSES = [
+  'Naruto', 'Boruto', 'One Piece', 'Dragon Ball', 'Dragon Ball Z', 'Bleach', "L'Attaque des Titans", 'Death Note',
+  'Fullmetal Alchemist', 'My Hero Academia', 'Demon Slayer', 'Jujutsu Kaisen', 'Hunter x Hunter', 'Fairy Tail',
+  'Sword Art Online', 'Tokyo Ghoul', 'One Punch Man', 'Pokémon', 'Chainsaw Man', 'Spy x Family', 'Haikyu!!',
+  'Black Clover', 'Cowboy Bebop', 'Neon Genesis Evangelion', 'Code Geass', 'Steins;Gate', 'Dr. Stone',
+  'Mob Psycho 100', 'Re:Zero', "JoJo's Bizarre Adventure", 'Berserk', 'Vinland Saga', 'Blue Lock', 'Détective Conan',
+  'Yu-Gi-Oh!', 'Sailor Moon', 'Gintama', 'Fruits Basket', 'Assassination Classroom', 'Soul Eater',
+  'Seven Deadly Sins', 'Fire Force', 'Dandadan', 'Frieren', 'Kaguya-sama', 'Oshi no Ko', 'Solo Leveling',
+  'Tower of God', 'The God of High School', 'Toradora', 'Clannad', 'Your Name', 'Le Voyage de Chihiro',
+  'Princesse Mononoké', 'Monster', 'Death Parade', 'Parasyte', 'Hellsing', 'Trigun', 'Samurai Champloo',
+  'Kenshin le vagabond', 'Yu Yu Hakusho', 'Les Chevaliers du Zodiaque', 'Olive et Tom', 'Slam Dunk', 'Hajime no Ippo',
+  'Gundam', 'Digimon', 'Fate/stay night', 'Made in Abyss', 'Violet Evergarden', 'Akame ga Kill', 'No Game No Life',
+  'Overlord', 'Moi, quand je me réincarne en Slime', 'Konosuba', 'Mashle', 'Kaiju No. 8', 'The Promised Neverland',
+  'Classroom of the Elite', 'Bocchi the Rock!', "Hell's Paradise", 'Noragami', 'Blue Exorcist', 'D.Gray-man',
+  'Attack on Titan: Junior High', 'Nana', 'Ouran High School Host Club', 'Mushoku Tensei', 'Vivy: Fluorite Eye\'s Song'
+];
 
-  const attempt = async () => {
-    const questions = list
-      .map((q, i) => `${i + 1}. ${q.univers ? `[${q.univers}] ` : ''}${q.question}`)
-      .join('\n');
-
-    // Le modèle répond lui-même SANS voir la réponse proposée, puis on compare
-    const independent = await groqJson(
-      `Réponds de façon brève et exacte à chacune de ces questions de quiz. Si tu n'es pas certain, mets "?".
-
-${questions}
-
-Réponds en JSON : {"items":[{"n":1,"answer":"..."}]}`,
-      1500,
-      0
-    );
-
-    const given = new Map();
-    for (const item of independent?.items || []) given.set(Number(item?.n), String(item?.answer || '').trim());
-
-    const rows = list
-      .map(
-        (q, i) =>
-          `${i + 1}. Question : ${q.question} | Réponse proposée : ${q.answer} | Réponse indépendante : ${given.get(i + 1) || '?'}`
-      )
-      .join('\n');
-
-    const verdict = await groqJson(
-      `Tu es relecteur exigeant d'un quiz. Pour chaque ligne, réponds :
-- "same" : true si les deux réponses désignent la même chose (même écrites autrement : VO/VF, transcription, forme courte) ;
-- "ok" : true seulement si la réponse proposée est EXACTE selon l'œuvre originale ou les faits établis ; si tout ce que la question affirme (liens de parenté, rôles, événements, chronologie) est vrai ; si la situation décrite existe vraiment ; si UNE SEULE réponse est possible (pas de double volet, pas de record contestable, pas de donnée qui change avec le temps) ; et si la question est claire, non ambiguë, compréhensible seule et correctement écrite en français ;
-- "lvl" : false SEULEMENT si la question est clairement hors du niveau demandé (trop facile ou trop difficile) — niveau demandé : ${levelRule}. Sinon true.
-Au moindre doute sur l'exactitude, mets ok = false. Si la réponse indépendante est "?", juge avec tes propres connaissances et sois très prudent.
-
-${rows}
-
-Réponds en JSON : {"items":[{"n":1,"same":true,"ok":true,"lvl":true}]}`,
-      1500,
-      0
-    );
-
-    return { verdict, given };
-  };
-
-  let result = null;
-  for (let i = 0; i < 2 && !result; i++) {
-    try {
-      result = await attempt();
-    } catch (error) {
-      logger.warn({ error: error?.message }, 'Sitri~Quiz : relecture des questions impossible.');
-      if (i === 0) await sleep(2500);
-    }
-  }
-
-  // Relecture impossible = on n'accepte rien (pas de question non vérifiée)
-  if (!result) return [];
-
-  const byN = new Map();
-  for (const item of result.verdict?.items || []) byN.set(Number(item?.n), item);
-  if (!byN.size) return [];
-
-  return list.filter((q, i) => {
-    const v = byN.get(i + 1);
-    if (!v) return false;
-    const independentAnswer = result.given.get(i + 1);
-    const agrees =
-      v.same === true ||
-      Boolean(independentAnswer && independentAnswer !== '?' && isQuizAnswerCorrect(independentAnswer, q));
-    const ok = v.ok === true || v.ok === 'true';
-    return agrees && ok && v.lvl !== false;
-  });
-}
+const QUIZ_CG_TOPICS = [
+  'géographie (pays, capitales, fleuves, montagnes)', "histoire de France", "histoire du monde",
+  'sciences (physique, chimie)', 'corps humain et santé', 'nature et animaux', 'astronomie et espace',
+  'littérature et auteurs', 'peinture et arts', 'musique classique et instruments', 'cinéma et grands réalisateurs',
+  'sport (règles et grandes compétitions)', 'mythologie grecque et romaine', 'langue française et expressions',
+  'inventions et inventeurs', "histoire de l'informatique et de la technologie", 'gastronomie du monde',
+  'monuments et architecture', 'civilisations anciennes et religions', 'mathématiques (notions simples)',
+  "Afrique de l'Ouest : pays, histoire et culture", "Afrique : géographie et personnages historiques"
+];
 
 function quizLevelInstruction(category, level) {
   if (category === 'multivers') {
     if (level === 'facile') {
-      return "niveau FACILE : un fan qui a regardé l'anime répond sans réfléchir (personnage principal, village/lieu célèbre, technique ou événement emblématique, début de l'histoire). Exemple de difficulté (ne le reprends pas) : « Dans Naruto, comment s'appelle le village caché d'où vient Naruto ? »";
+      return "FACILE : un fan qui a vu les premiers épisodes répond sans réfléchir (héros, lieu ou technique emblématique, début de l'histoire). Exemple de difficulté (ne le reprends pas) : « Comment s'appelle le village caché d'où vient Naruto ? »";
     }
     if (level === 'eleve') {
-      return "niveau ÉLEVÉ : fan confirmé ; détails précis d'un arc, personnage secondaire, cause ou conséquence d'un événement, règle du système de pouvoirs. Difficile mais toujours canonique, vérifiable et équitable. Exemple de difficulté (ne le reprends pas) : « Dans Hunter x Hunter, quel type de Nen maîtrise Gon ? »";
+      return "DIFFICILE : fan confirmé ; détails précis d'un arc, personnage secondaire important, cause ou conséquence d'un événement, règle du système de pouvoirs. Difficile mais toujours canonique, vérifiable et équitable. Exemple de difficulté (ne le reprends pas) : « Quel type de Nen maîtrise Gon ? »";
     }
-    return "niveau MOYEN : niveau fan ; jamais une question que quelqu'un ayant vu quelques épisodes saurait (pas de « qui est le héros de… »), mais rien d'impossible ; noms de techniques, causes, personnages secondaires importants, déroulement d'arcs. Exemple de difficulté (ne le reprends pas) : « Dans Demon Slayer, quel souffle Tanjiro utilise-t-il au début de son entraînement ? »";
+    return "MOYEN : niveau fan régulier ; pas une question que quelqu'un ayant vu quelques épisodes saurait, mais rien d'impossible ; noms de techniques, personnages secondaires importants, déroulement d'arcs. Exemple de difficulté (ne le reprends pas) : « Quel souffle Tanjiro utilise-t-il au début de son entraînement ? »";
   }
 
   if (level === 'facile') {
-    return "niveau FACILE : culture de base que presque tout le monde connaît (capitales de pays très célèbres, planètes, animaux, couleurs, formes, drapeaux, grands monuments). Exemple de difficulté (ne le reprends pas) : « Quelle planète est la plus proche du Soleil ? »";
+    return "FACILE : culture de base que presque tout le monde connaît (capitales très célèbres, planètes, animaux, couleurs, grands monuments). Exemple de difficulté (ne le reprends pas) : « Quelle planète est la plus proche du Soleil ? »";
   }
   if (level === 'eleve') {
-    return "niveau ÉLEVÉ : pour passionnés de culture générale ; histoire précise, littérature, sciences, géographie moins connue, mais réponse unique et incontestable. Exemple de difficulté (ne le reprends pas) : « Quel traité de 1648 a mis fin à la guerre de Trente Ans ? »";
+    return "DIFFICILE : pour passionnés de culture générale ; histoire précise, littérature, sciences, géographie moins connue, mais réponse unique et incontestable. Exemple de difficulté (ne le reprends pas) : « Quel traité de 1648 a mis fin à la guerre de Trente Ans ? »";
   }
-  return "niveau MOYEN : niveau lycée / curieux ; il faut avoir un peu appris ou lu pour répondre (capitales moins évidentes, dates majeures, auteurs, découvertes). Exemple de difficulté (ne le reprends pas) : « Quelle est la capitale de l'Australie ? »";
+  return "MOYEN : niveau lycée / curieux ; il faut avoir un peu appris ou lu pour répondre (capitales moins évidentes, dates majeures, auteurs, découvertes). Exemple de difficulté (ne le reprends pas) : « Quelle est la capitale de l'Australie ? »";
+}
+
+// Groq : uniquement des gros modèles (les petits inventent des questions absurdes)
+async function groqStrongJson(prompt, maxTokens = 2500, temperature = 0) {
+  const models = [
+    ...new Set([cleanEnv(process.env.GROQ_VERIFY_MODEL), 'llama-3.3-70b-versatile', 'meta-llama/llama-4-scout-17b-16e-instruct'])
+  ].filter(Boolean);
+  let lastError = null;
+
+  for (const model of models) {
+    try {
+      const res = await axios.post(
+        'https://api.groq.com/openai/v1/chat/completions',
+        {
+          model,
+          messages: [
+            { role: 'system', content: 'Tu es un spécialiste rigoureux de quiz. Tu réponds uniquement par un objet JSON valide.' },
+            { role: 'user', content: prompt }
+          ],
+          temperature,
+          max_tokens: maxTokens,
+          response_format: { type: 'json_object' }
+        },
+        { headers: { Authorization: `Bearer ${CONFIG.groqKey}` }, timeout: 45000 }
+      );
+      return JSON.parse(res.data?.choices?.[0]?.message?.content || '{}');
+    } catch (error) {
+      lastError = error;
+      const status = error?.response?.status;
+      if (status === 429 || status === 404 || status >= 500) continue;
+      throw error;
+    }
+  }
+  throw lastError || new Error('Groq indisponible.');
+}
+
+// Appelle l'IA préférée, puis l'autre en secours
+async function quizLlmJson(prompt, { prefer = 'gemini', maxTokens = 3500, temperature = 0.7 } = {}) {
+  const order = prefer === 'groq' ? ['groq', 'gemini'] : ['gemini', 'groq'];
+  let lastError = null;
+
+  for (const provider of order) {
+    try {
+      if (provider === 'gemini' && CONFIG.geminiKey) {
+        const text = await geminiGenerate([{ text: prompt }], { maxTokens, temperature, timeout: 60000 });
+        const parsed = parseJsonLoose(text);
+        if (parsed) return { data: parsed, provider };
+      } else if (provider === 'groq' && CONFIG.groqKey) {
+        return { data: await groqStrongJson(prompt, maxTokens, temperature), provider };
+      }
+    } catch (error) {
+      lastError = error;
+      logger.warn({ provider, status: error?.response?.status, error: error?.message }, 'Quiz : appel IA échoué.');
+    }
+  }
+  throw lastError || new Error('Aucune IA disponible pour les questions.');
+}
+
+function quizCandidateLooksValid(question, answer) {
+  if (question.length < 15 || question.length > 230) return false;
+  if (!/\?\s*$/.test(question)) return false;
+  if (!/^[A-ZÀ-ÖØ-Þ«"'(0-9]/.test(question)) return false;
+  if (!answer || answer.length > 60 || answer.split(/\s+/).length > 6) return false;
+  if (/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}]/u.test(question + answer)) return false;
+  if (answer.length > 3 && normalizeLoose(question).includes(normalizeLoose(answer))) return false;
+  return true;
+}
+
+// Relecture : une autre IA répond à l'aveugle, puis un juge valide (exactitude, clarté, univers, niveau)
+async function verifyQuizQuestions(list, level = 'moyen', category = 'multivers') {
+  if (!list.length) return [];
+
+  const numbered = list.map((q, i) => `${i + 1}. ${q.univers ? `[${q.univers}] ` : ''}${q.question}`).join('\n');
+
+  let blind;
+  try {
+    const out = await quizLlmJson(
+      `Réponds de façon brève et exacte à chaque question de quiz. Si tu n'es pas certain, mets "?".\n\n${numbered}\n\nRéponds en JSON : {"items":[{"n":1,"answer":"..."}]}`,
+      { prefer: 'groq', maxTokens: 2000, temperature: 0 }
+    );
+    blind = out.data;
+  } catch (error) {
+    logger.warn({ error: error?.message }, 'Quiz : relecture (réponses à l’aveugle) impossible.');
+    return [];
+  }
+
+  const given = new Map();
+  for (const item of blind?.items || []) given.set(Number(item?.n), String(item?.answer || '').trim());
+
+  const multivers = category === 'multivers';
+  const rows = list
+    .map(
+      (q, i) =>
+        `${i + 1}. ${q.univers ? `[${q.univers}] ` : ''}${q.question} | Réponse proposée : ${q.answer} | Réponse indépendante : ${given.get(i + 1) || '?'}`
+    )
+    .join('\n');
+
+  let verdict;
+  try {
+    const out = await quizLlmJson(
+      `Tu es relecteur EXIGEANT d'un quiz francophone ${multivers ? 'sur les animés, mangas et manhwas' : 'de culture générale'}. Pour chaque ligne, réponds :
+- "same" : true si la réponse proposée et la réponse indépendante désignent la même chose (écritures, VO/VF, forme courte acceptées) ;
+- "ok" : true SEULEMENT si la réponse proposée est exacte, si tout ce que la question affirme est vrai, si la question est claire, sensée, bien écrite en français, compréhensible seule, et n'admet qu'UNE seule bonne réponse (pas de double volet, pas de record contestable, pas de donnée qui change avec le temps) ;
+${multivers ? '- "univers_ok" : true si la question ET la réponse appartiennent bien à l\'univers indiqué entre crochets, sinon false ;\n' : ''}- "difficulte" : entier de 1 (connu de tous) à 5 (très pointu).
+Au moindre doute, mets "ok" à false. Une question absurde, incohérente ou mal formulée est toujours rejetée.
+Niveau visé : ${quizLevelInstruction(category, level)}
+
+${rows}
+
+Réponds en JSON : {"items":[{"n":1,"same":true,"ok":true,${multivers ? '"univers_ok":true,' : ''}"difficulte":2}]}`,
+      { prefer: 'gemini', maxTokens: 2500, temperature: 0 }
+    );
+    verdict = out.data;
+  } catch (error) {
+    logger.warn({ error: error?.message }, 'Quiz : relecture (juge) impossible.');
+    return [];
+  }
+
+  const byN = new Map();
+  for (const item of verdict?.items || []) byN.set(Number(item?.n), item);
+
+  const band = { facile: [1, 2], moyen: [2, 4], eleve: [4, 5] }[level] || [1, 5];
+
+  return list.filter((q, i) => {
+    const v = byN.get(i + 1);
+    if (!v) return false;
+    const blindAnswer = given.get(i + 1);
+    const agrees = v.same === true || Boolean(blindAnswer && blindAnswer !== '?' && isQuizAnswerCorrect(blindAnswer, q));
+    const ok = v.ok === true;
+    const universeOk = !multivers || v.univers_ok === true;
+    const d = Number(v.difficulte);
+    const levelOk = !Number.isFinite(d) || (d >= band[0] && d <= band[1]);
+    return agrees && ok && universeOk && levelOk;
+  });
 }
 
 async function generateTextQuizQuestions(category, total, level = 'moyen', onProgress = null, opts = {}) {
   const questions = [];
-  const usedTopics = [];
   const usedAnswers = new Set();
+  const usedUnivers = [];
   const history = await loadQuizHistory(category);
-  pruneQuizHistory(category).catch(() => {});
+  const excludeKeys = new Set((opts.exclude || []).map(q => normalizeLoose(q)));
 
   const startedAt = Date.now();
-  const budgetMs = opts.budgetMs || 120 * 1000; // temps maximum de recherche en direct
-  const excludeKeys = new Set((opts.exclude || []).map(q => normalizeLoose(q)));
-  const maxAttempts = Math.max(20, Math.ceil(total * 1.3));
+  const budgetMs = opts.budgetMs || 90000;
+  const maxAttempts = Math.max(6, Math.ceil(total / 2) + 4);
   let attempts = 0;
   let failures = 0;
-  let progressSent = false;
 
   while (questions.length < total && attempts < maxAttempts && Date.now() - startedAt < budgetMs) {
     attempts++;
-    const remaining = total - questions.length;
-    const need = Math.min(8, remaining + 3); // on en demande plus : la relecture en écarte une partie
-    const recent = [...questions.map(q => q.question), ...(opts.exclude || []).slice(-15), ...history.recent].slice(0, 40).join(' | ') || 'aucune';
+    const need = Math.min(10, total - questions.length + 4);
+    const recent =
+      [...questions.map(q => q.question), ...(opts.exclude || []).slice(-12), ...history.recent].slice(0, 30).join(' | ') ||
+      'aucune';
 
     const prompt =
       category === 'multivers'
-        ? `Tu animes un quiz entre fans d'animés et de mangas sur WhatsApp. Génère exactement ${need} questions en français.
+        ? `Tu es créateur de quiz, expert en animés, mangas et manhwas, et tu écris en français naturel.
+Génère exactement ${need} questions de quiz de niveau ${quizLevelInstruction('multivers', level)}
 
-Ton et formulation :
-- écris comme un fan qui lance une question à ses potes : naturel, décontracté, phrases simples et fluides (pas de style scolaire, pas de ton robotique) ;
-- utilise la terminologie française courante de la VF/VOSTFR (ex. « souffle » et non « respiration » pour Demon Slayer) ;
-- la question doit être complète, claire et compréhensible seule, sans sous-entendu ni référence floue ; cite les noms et la situation utiles.
+UNIVERS : choisis ${need} univers DIFFÉRENTS (une seule question par univers) parmi : ${shuffleInPlace([...QUIZ_MULTIVERS_UNIVERSES]).slice(0, Math.max(need * 3, 24)).join(', ')}.
+Évite ces univers déjà utilisés ici : ${usedUnivers.slice(-20).join(', ') || 'aucun'}.
 
-Niveau : ${quizLevelInstruction('multivers', level)} ;
-- environ la moitié de questions de COMPRÉHENSION DE L'HISTOIRE (pourquoi, comment, dans quel but, quelle conséquence), l'autre moitié de questions factuelles précises.
-
-Fiabilité (très important) :
-- UNE seule question par univers dans ce lot : chaque question porte sur un anime/manga DIFFÉRENT ;
-- uniquement des faits de l'œuvre originale (canon) : jamais de théorie de fans, de classement de puissance, de numéro d'épisode/chapitre ni de date de sortie ;
-- ne pose que des questions dont tu es absolument certain de la réponse ; au moindre doute, change de sujet ;
-- UNE seule réponse attendue : jamais de question à double volet ;
-- la réponse ne doit pas apparaître dans la question.
-
-Champ "type" :
-- "nom" : la réponse est un nom propre (personnage, technique, lieu...) ;
-- "court" : réponse de 1 à 4 mots qui n'est pas un nom propre ;
-- "explication" : réponse d'une phrase courte (15 mots maximum) ; mets dans "keypoints" les 1 à 3 idées essentielles à retrouver.
-Champ "alts" : toutes les façons acceptables de répondre (VO, VF, VOSTFR, anglais, romaji, prénom seul ou nom de famille unique).
-Univers déjà utilisés dans ce quiz : ${usedTopics.slice(-20).join(', ') || 'aucun'}.
+QUALITÉ — chaque question doit :
+- être claire, complète, grammaticalement correcte et naturelle, comme un fan qui lance un quiz à ses amis ;
+- porter sur un fait précis, CERTAIN et vérifiable de l'œuvre originale (canon) : jamais de théorie de fans, de classement de puissance, d'opinion, de numéro d'épisode ou de chapitre ;
+- avoir UNE seule bonne réponse courte (1 à 5 mots) qui ne figure pas dans la question ;
+- utiliser les noms de la VF/VOSTFR connus des fans francophones ;
+- respecter exactement le niveau demandé ;
+- si tu as le moindre doute sur la réponse, change de question.
 Questions déjà posées (interdites) : ${recent}.
-Réponds en JSON : {"questions":[{"univers":"nom de l'anime/manga","type":"nom|court|explication","question":"...","answer":"...","alts":["..."],"keypoints":["..."]}]}`
-        : `Tu animes un quiz de culture générale entre potes sur WhatsApp. Génère exactement ${need} questions en français.
-Règles :
-- écris naturellement, comme un humain qui pose la question à l'oral (simple, fluide, décontracté) ;
-- sujets variés (géographie, histoire, sciences, arts, littérature, sport, nature, technologie) : pas deux questions sur le même sujet dans le lot ;
-- ${quizLevelInstruction('cg', level)} ; question complète, claire et compréhensible seule ;
-- réponse courte (1 à 4 mots), précise et incontestable ;
-- INTERDIT : records ou « le plus… » contestables, chiffres qui changent (population, classements), actualité, « qui est l'actuel… », questions à plusieurs réponses possibles, questions piégeuses ;
-- ne pose que des questions dont tu es absolument certain de la réponse, n'invente rien ;
-- la réponse ne doit pas apparaître dans la question.
-Champ "type" : "nom" (nom propre) ou "court" (autre réponse courte).
-Champ "person" : true si la réponse est le nom d'une personne.
-Champ "usual" : nom d'usage universel si différent du nom de famille (ex : "Napoléon"), sinon "".
-Champ "alts" : variantes, traductions ou nom de famille seul si personne (jamais le prénom seul).
+Réponds en JSON : {"questions":[{"univers":"nom de l'œuvre","question":"...","answer":"...","alts":["variante acceptable"]}]}`
+        : `Tu es créateur de quiz de culture générale, et tu écris en français naturel.
+Génère exactement ${need} questions de quiz de niveau ${quizLevelInstruction('cg', level)}
+
+THÈMES : varie les sujets (une seule question par thème dans ce lot) parmi : ${shuffleInPlace([...QUIZ_CG_TOPICS]).slice(0, Math.max(6, Math.min(need, QUIZ_CG_TOPICS.length))).join(' ; ')}.
+
+QUALITÉ — chaque question doit :
+- être claire, complète, grammaticalement correcte et naturelle, comme à l'oral ;
+- avoir UNE seule bonne réponse courte (1 à 4 mots), précise et incontestable, qui ne figure pas dans la question ;
+- JAMAIS de record contestable, de chiffre qui change avec le temps (population, classement), de sujet d'actualité ou de question piège ;
+- respecter exactement le niveau demandé ;
+- si tu as le moindre doute sur la réponse, change de question.
 Questions déjà posées (interdites) : ${recent}.
-Réponds en JSON : {"questions":[{"type":"nom|court","person":false,"usual":"","question":"...","answer":"...","alts":["..."]}]}`;
+Réponds en JSON : {"questions":[{"question":"...","answer":"...","alts":["variante acceptable"],"person":false}]}`;
 
     try {
-      const data = await groqJson(prompt, 3500, 0.65);
-      const list = Array.isArray(data.questions) ? data.questions : [];
+      const { data } = await quizLlmJson(prompt, { prefer: 'gemini', maxTokens: 4000, temperature: 0.8 });
+      const list = Array.isArray(data?.questions) ? data.questions : [];
       const batch = [];
 
       for (const item of list) {
         const question = String(item?.question || '').trim();
         const answer = String(item?.answer || '').trim();
-        if (!question || !answer || answer.length > 140) continue;
-        if (answer.length > 3 && normalizeLoose(question).includes(normalizeLoose(answer))) continue;
+        if (!quizCandidateLooksValid(question, answer)) continue;
 
         const key = normalizeLoose(question);
-        if (excludeKeys.has(key)) continue;
-        if (questions.some(q => normalizeLoose(q.question) === key)) continue;
-        if (batch.some(q => normalizeLoose(q.question) === key)) continue;
-
-        const qKey = `q:${key}`;
         const answerKey = normalizeLoose(answer);
-
-        // Une même réponse ne revient pas deux fois dans le même quiz
+        if (excludeKeys.has(key) || history.keys.has(`q:${key}`)) continue;
+        if (questions.some(q => normalizeLoose(q.question) === key) || batch.some(q => normalizeLoose(q.question) === key)) continue;
         if (usedAnswers.has(answerKey) || batch.some(q => normalizeLoose(q.answer) === answerKey)) continue;
-
-        // Historique : on évite les questions déjà posées. Pour le multivers on évite aussi
-        // la même réponse dans le même univers ; en culture générale la même réponse
-        // (ex. « Paris ») peut revenir avec une autre question.
-        const aKey = `a:${normalizeLoose(item?.univers || '')}|${answerKey}`;
-        if (history.keys.has(qKey)) continue;
-        if (category === 'multivers' && history.keys.has(aKey)) continue;
 
         let univers = '';
         if (category === 'multivers') {
           univers = String(item?.univers || '').trim();
+          if (!univers) continue;
           const topic = normalizeLoose(univers);
-          if (topic && usedTopics.includes(topic) && attempts <= 8) continue;
-          if (topic && !usedTopics.includes(topic)) usedTopics.push(topic);
+          if (batch.some(q => normalizeLoose(q.univers) === topic)) continue;
         }
 
-        const answerType = ['nom', 'court', 'explication'].includes(item?.type) ? item.type : 'court';
         let alts = cleanQuizAlts(item?.alts, question);
         const person = category === 'cg' && item?.person === true;
-
         if (person) {
           const tokens = significantTokens(answer);
           if (tokens.length >= 2) {
-            alts = alts.filter(a => normalizeLoose(a) !== tokens[0]);
             const last = tokens[tokens.length - 1];
             if (!alts.some(a => significantTokens(a).includes(last))) alts.push(last);
           }
-          const usual = String(item?.usual || '').trim();
-          if (usual && usual.length <= 30) alts.push(usual);
         }
 
         batch.push({
           type: 'text',
-          answerType,
+          answerType: 'court',
           person,
           univers,
           question,
           answer,
           alts,
-          keypoints: Array.isArray(item?.keypoints) ? item.keypoints.map(String).slice(0, 4) : [],
-          histKeys: [
-            { key: qKey, label: question },
-            { key: aKey, label: '' }
-          ]
+          keypoints: [],
+          histKeys: [{ key: `q:${key}`, label: question }]
         });
       }
 
-      // Relecture : seules les questions validées (exactes + bon niveau) sont gardées
       const verified = await verifyQuizQuestions(batch, level, category);
       for (const q of verified) {
         if (questions.length >= total) break;
         questions.push(q);
         usedAnswers.add(normalizeLoose(q.answer));
+        if (q.univers) usedUnivers.push(q.univers);
       }
 
       failures = 0;
-
-      if (!progressSent && onProgress && questions.length >= Math.ceil(total / 2) && questions.length < total) {
-        progressSent = true;
+      if (onProgress && questions.length) {
         try {
           onProgress(questions.length, total);
         } catch {}
@@ -8620,32 +8792,35 @@ Réponds en JSON : {"questions":[{"type":"nom|court","person":false,"usual":"","
     } catch (error) {
       failures++;
       const status = error?.response?.status;
-      const detail = String(error?.response?.data?.error?.message || error?.message || error).slice(0, 160);
-      lastQuizGenerationError = `Groq ${status || ''} : ${detail}`;
-      logger.warn({ status, detail }, 'Sitri~Quiz : génération de questions échouée.');
-      // Clé refusée, quota atteint ou plusieurs échecs de suite : on s'arrête, la réserve réessaiera plus tard
-      if ([400, 401, 403, 404, 429].includes(status) || failures >= 3) break;
-      await sleep(Math.min(10000, 2000 * failures)); // on laisse respirer l'API (limite de débit)
+      lastQuizGenerationError = `IA ${status || ''} : ${String(error?.message || error).slice(0, 150)}`;
+      logger.warn({ status, error: error?.message }, 'Sitri~Quiz : génération de questions échouée.');
+      if (failures >= 2) break;
+      await sleep(2500 * failures);
     }
   }
 
-
-  return questions.slice(0, total);
+  return questions;
 }
 
-// ─── RÉSERVE DE QUESTIONS DÉJÀ RELUES ───
-// Le bot prépare des questions vérifiées en arrière-plan : au lancement d'un quiz,
-// elles sont prêtes tout de suite. Seules les catégories/niveaux déjà joués sont réapprovisionnés.
+// ─── RÉSERVE DE QUESTIONS IA DÉJÀ RELUES ───
+// Le bot prépare en arrière-plan, pour chaque catégorie et chaque niveau, des questions vérifiées :
+// au lancement d'un quiz elles sont prêtes tout de suite et les questions ne se répètent plus.
 
-const QUIZ_RESERVE_TARGET = 60;
-const QUIZ_RESERVE_DAILY_BATCHES = 20; // plafond par jour pour ménager le quota Groq
+const QUIZ_RESERVE_TARGET = 150;
+const QUIZ_RESERVE_BATCH = 10;
+const QUIZ_RESERVE_DAILY_BATCHES = 40; // plafond par jour pour ménager les quotas des IA
+const QUIZ_RESERVE_VERSION = 'v3';
 let quizReserveDay = '';
 let quizReserveDayCount = 0;
+const quizReserveDemand = new Set();
+let quizLiveGenerations = 0;
+let quizReserveBusy = false;
+let quizReserveWorkerStarted = false;
+let quizReserveFailStreak = 0;
 
-// Les questions générées par l'IA sont DÉSACTIVÉES par défaut (qualité trop irrégulière) :
-// seule la banque vérifiée à la main est utilisée. Pour les réactiver : variable QUIZ_AI=1
+// QUIZ_AI=0 désactive les questions IA (seule la banque est utilisée). Il faut GEMINI_API_KEY ou GROQ_API_KEY.
 function quizAiDisabled() {
-  return cleanEnv(process.env.QUIZ_AI) !== '1';
+  return cleanEnv(process.env.QUIZ_AI) === '0' || !(CONFIG.geminiKey || CONFIG.groqKey);
 }
 
 function quizReserveDailyBatches() {
@@ -8656,35 +8831,9 @@ function quizReserveDailyBatches() {
   }
   return quizReserveDayCount;
 }
-const QUIZ_RESERVE_BATCH = 8;
-const quizReserveDemand = new Set();
-let quizLiveGenerations = 0;
-let quizReserveBusy = false;
-let quizReserveWorkerStarted = false;
-let quizReserveFailStreak = 0;
 
 async function markQuizReserveDemand(category, level) {
-  const key = `${category}:${level}`;
-  if (quizReserveDemand.has(key)) return;
-  quizReserveDemand.add(key);
-  try {
-    await executeDbWithRetry({
-      sql: `INSERT INTO bot_flags (key, value) VALUES (?, '1')
-            ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-      args: [`qres:${key}`]
-    });
-  } catch (error) {
-    logger.warn({ error: error?.message }, 'Réserve quiz : demande non enregistrée.');
-  }
-}
-
-async function loadQuizReserveDemand() {
-  try {
-    const res = await executeDbWithRetry({ sql: "SELECT key FROM bot_flags WHERE key LIKE 'qres:%'", args: [] });
-    for (const row of res.rows || []) quizReserveDemand.add(String(row.key).slice(5));
-  } catch (error) {
-    logger.warn({ error: error?.message }, 'Réserve quiz : lecture impossible.');
-  }
+  quizReserveDemand.add(`${category}:${level}`);
 }
 
 async function quizReserveRows(category, level) {
@@ -8713,46 +8862,11 @@ async function quizReserveAdd(category, level, questions) {
   }
 }
 
-// Retire de la réserve jusqu'à `count` questions jamais posées
-async function quizReserveTake(category, level, count, history) {
-  const out = [];
-  const usedKeys = new Set();
-  const usedAnswers = new Set();
-  const toDelete = [];
-
-  for (const row of await quizReserveRows(category, level)) {
-    if (out.length >= count) break;
-    toDelete.push(row.id);
-
-    let q = null;
-    try {
-      q = JSON.parse(String(row.payload));
-    } catch {
-      continue;
-    }
-    if (!q?.question || !q?.answer) continue;
-
-    const key = `q:${normalizeLoose(q.question)}`;
-    const answerKey = normalizeLoose(q.answer);
-    if (history.keys.has(key) || usedKeys.has(key) || usedAnswers.has(answerKey)) continue;
-
-    usedKeys.add(key);
-    usedAnswers.add(answerKey);
-    out.push(q);
-  }
-
-  for (const id of toDelete) {
-    await executeDbWithRetry({ sql: 'DELETE FROM quiz_reserve WHERE id = ?', args: [id] }).catch(() => {});
-  }
-  return out;
-}
-
 // Retourne 'ok' (des questions ajoutées), 'full' (rien à faire) ou 'fail'
 async function refillQuizReserveOnce() {
   if (
     quizReserveBusy ||
     quizLiveGenerations > 0 ||
-    !CONFIG.groqKey ||
     quizAiDisabled() ||
     quizReserveDailyBatches() >= QUIZ_RESERVE_DAILY_BATCHES
   ) {
@@ -8762,11 +8876,11 @@ async function refillQuizReserveOnce() {
 
   try {
     let best = null;
-    for (const key of quizReserveDemand) {
-      const [category, level] = key.split(':');
-      if (!AUTO_QUIZ_LEVELS[level] || !['multivers', 'cg'].includes(category)) continue;
-      const count = (await quizReserveRows(category, level)).length;
-      if (count < QUIZ_RESERVE_TARGET && (!best || count < best.count)) best = { category, level, count };
+    for (const category of ['multivers', 'cg']) {
+      for (const level of ['facile', 'moyen', 'eleve']) {
+        const count = (await quizReserveRows(category, level)).length;
+        if (count < QUIZ_RESERVE_TARGET && (!best || count < best.count)) best = { category, level, count };
+      }
     }
     if (!best) return 'full';
 
@@ -8778,16 +8892,15 @@ async function refillQuizReserveOnce() {
     }
 
     const questions = await generateTextQuizQuestions(best.category, QUIZ_RESERVE_BATCH, best.level, null, {
-      budgetMs: 70000,
-      noBank: true,
+      budgetMs: 90000,
       exclude: [...existing, ...bankQuestionTexts(best.category, best.level)]
     });
+    quizReserveDayCount++;
 
     if (!questions.length) return 'fail';
     await quizReserveAdd(best.category, best.level, questions);
-    quizReserveDayCount++;
     logger.info(
-      { category: best.category, level: best.level, added: questions.length, total: best.count + questions.length },
+      { category: best.category, level: best.level, ajoutees: questions.length, total: best.count + questions.length },
       'Réserve quiz : questions ajoutées.'
     );
     return 'ok';
@@ -8803,11 +8916,27 @@ function startQuizReserveWorker() {
   if (quizReserveWorkerStarted) return;
   quizReserveWorkerStarted = true;
 
-  if (quizAiDisabled()) {
-    // On supprime les anciennes questions générées par l'IA : il ne reste que la banque vérifiée
-    executeDbWithRetry({ sql: 'DELETE FROM quiz_reserve', args: [] }).catch(() => {});
-    return;
-  }
+  // Les anciennes questions (versions précédentes, qualité insuffisante) sont supprimées une seule fois
+  (async () => {
+    try {
+      const res = await executeDbWithRetry({
+        sql: "SELECT value FROM bot_flags WHERE key = 'quiz_reserve_version'",
+        args: []
+      });
+      if (quizAiDisabled() || String(res.rows?.[0]?.value || '') !== QUIZ_RESERVE_VERSION) {
+        await executeDbWithRetry({ sql: 'DELETE FROM quiz_reserve', args: [] });
+        await executeDbWithRetry({
+          sql: `INSERT INTO bot_flags (key, value) VALUES ('quiz_reserve_version', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+          args: [QUIZ_RESERVE_VERSION]
+        });
+      }
+    } catch (error) {
+      logger.warn({ error: error?.message }, 'Réserve quiz : nettoyage impossible.');
+    }
+  })();
+
+  if (quizAiDisabled()) return;
 
   const loop = async () => {
     let delay = 10 * 60 * 1000;
@@ -8815,19 +8944,18 @@ function startQuizReserveWorker() {
       const status = await refillQuizReserveOnce();
       if (status === 'ok') {
         quizReserveFailStreak = 0;
-        delay = 45 * 1000;
+        delay = 40 * 1000;
       } else if (status === 'fail') {
         quizReserveFailStreak++;
-        delay = Math.min(15 * 60 * 1000, 2 * 60 * 1000 * quizReserveFailStreak); // on ménage l'API si elle est saturée
+        delay = Math.min(15 * 60 * 1000, 2 * 60 * 1000 * quizReserveFailStreak); // on ménage les IA si elles sont saturées
       }
     } catch {}
     setTimeout(loop, delay);
   };
 
-  loadQuizReserveDemand().finally(() => setTimeout(loop, 60 * 1000));
+  setTimeout(loop, 45 * 1000);
 }
 
-// Questions d'un quiz texte : réserve d'abord (instantané), le reste est généré en direct
 let lastQuizGenerationError = '';
 
 async function fetchAniListCharacters(page) {
@@ -9307,7 +9435,7 @@ async function startAutoQuiz(session) {
         ? await generateIdQuizQuestions(session.total, session.level || 'moyen')
         : session.category === 'idv'
           ? await generateIdvQuizQuestions(session.total, session.level || 'moyen')
-          : await prepareBankQuizQuestions(session);
+          : await prepareBankQuizQuestions(session, text => quizSend(jid, { text }).catch(() => {}));
 
     if (autoQuizzes.get(jid) !== session) return;
 
@@ -9689,11 +9817,14 @@ async function processCommand(message) {
           } else if (voiceIntent) {
             await handleVoiceIntent(jid, message, sender, cleanPrompt, voiceIntent);
           } else if (voiceReplyChats.has(jid)) {
-            const rawReply = await askGroq(cleanPrompt, jid, {
-              senderJid: sender,
-              pushName: message?.pushName || ''
-            });
-            await sendVoiceReply(jid, rawReply, message, { fullTextIfCut: true });
+            // Mode vocal : 🗣️ sous le message, puis une note vocale courte (aucun texte)
+            reactToMessage(jid, message, '🗣️').catch(() => {});
+            const rawReply = await askGroq(
+              `${cleanPrompt}\n\n(Réponds comme à l'oral : 1 à 4 phrases courtes et naturelles, sans liste, sans markdown.)`,
+              jid,
+              { senderJid: sender, pushName: message?.pushName || '' }
+            );
+            await sendVoiceReply(jid, rawReply, message);
           } else {
             await handleAICommand(jid, message, sender, 'chat', cleanPrompt);
           }
@@ -9805,20 +9936,25 @@ async function processCommand(message) {
     const sub = String(args || '').trim().toLowerCase();
     if (sub === 'on') {
       voiceReplyChats.add(jid);
-      await sendReply(
-        jid,
-        '🎙️ 𝗠𝗢𝗗𝗘 𝗩𝗢𝗖𝗔𝗟 𝗔𝗖𝗧𝗜𝗩𝗘́\nJe répondrai désormais en note vocale quand tu m’appelles avec *Sitri-Nel* (les commandes du menu restent en texte).',
-        message
-      );
+      // Juste une réaction 🗣️, pas de texte
+      if (!(await reactToMessage(jid, message, '🗣️'))) await sendReply(jid, '🗣️', message);
       return;
     }
     if (sub === 'off') {
       voiceReplyChats.delete(jid);
-      await sendReply(jid, '🔇 𝗠𝗢𝗗𝗘 𝗩𝗢𝗖𝗔𝗟 𝗗𝗘́𝗦𝗔𝗖𝗧𝗜𝗩𝗘́\nJe réponds de nouveau par écrit.', message);
+      if (!(await reactToMessage(jid, message, '🔇'))) await sendReply(jid, '🔇', message);
+      return;
+    }
+    if (sub === 'info') {
+      await sendReply(
+        jid,
+        `🎙️ *Voix de Sitri-Nel*\n• Dernier vocal : ${lastVoiceEngine}\n• Voix demandées : ${VOICE_CONFIG.names.join(' > ')}\n• Hauteur : ${VOICE_CONFIG.pitch} Hz • Vitesse : ${VOICE_CONFIG.rate} %\n• Réglages : VOICE_NAME, VOICE_PITCH_HZ, VOICE_RATE_PCT (VOICE_FX=0 désactive le traitement du son)`,
+        message
+      );
       return;
     }
     if (!String(args || '').trim()) {
-      await sendReply(jid, '🎙️ Utilisation :\n• *Xvoix <texte>* (je lis ton texte)\n• *Xvoix on* / *Xvoix off*', message);
+      await sendReply(jid, '🎙️ Utilisation :\n• *Xvoix <texte>* (je lis ton texte)\n• *Xvoix on* / *Xvoix off*\n• *Xvoix info* (quelle voix est utilisée)', message);
       return;
     }
     await sendVoiceReply(jid, String(args).trim(), message);
