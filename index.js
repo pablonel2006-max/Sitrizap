@@ -98,7 +98,7 @@ const CONFIG = {
   pairingRefreshMs: Number(process.env.PAIRING_REFRESH_MS || 55000),
   ownerNumbers: readOwnerNumbers(),
   groqKey: cleanEnv(process.env.GROQ_API_KEY),
-  groqModel: cleanEnv(process.env.GROQ_MODEL) || 'llama-3.3-70b-versatile',
+  groqModel: cleanEnv(process.env.GROQ_MODEL) || 'openai/gpt-oss-120b',
   tursoUrl: cleanEnv(process.env.TURSO_DATABASE_URL),
   tursoToken: cleanEnv(process.env.TURSO_AUTH_TOKEN),
   serpApiKey: cleanEnv(process.env.SERPAPI_API_KEY || process.env.SERPAPI_KEY),
@@ -1683,7 +1683,7 @@ async function listGroqModels() {
     });
     cachedGroqModels = (res.data?.data || [])
       .map(m => m.id)
-      .filter(id => !/whisper|guard|tts|audio|distil|prompt-guard|gpt-oss/i.test(id));
+      .filter(id => !/whisper|guard|tts|audio|distil|prompt-guard/i.test(id));
     cachedGroqModelsAt = Date.now();
     return cachedGroqModels;
   } catch {
@@ -1742,13 +1742,10 @@ async function askGroq(prompt, chatJid, options = {}) {
 
   const dynamicModels = await listGroqModels();
   const preferredOrder = [
+    'openai/gpt-oss-120b',
+    'qwen/qwen3.6-27b',
+    'openai/gpt-oss-20b',
     'llama-3.3-70b-versatile',
-    'meta-llama/llama-4-maverick-17b-128e-instruct',
-    'meta-llama/llama-4-scout-17b-16e-instruct',
-    'qwen/qwen3-32b',
-    'llama3-70b-8192',
-    'mixtral-8x7b-32768',
-    'gemma2-9b-it',
     'llama-3.1-8b-instant'
   ];
 
@@ -1780,7 +1777,7 @@ async function askGroq(prompt, chatJid, options = {}) {
           model,
           messages,
           temperature: options.temperature ?? 0.25,
-          max_tokens: options.maxTokens ?? 1200
+          ...groqModelTuning(model, options.maxTokens ?? 1200)
         },
         {
           headers: {
@@ -1808,7 +1805,7 @@ async function askGroq(prompt, chatJid, options = {}) {
               model,
               messages,
               temperature: options.temperature ?? 0.25,
-              max_tokens: options.maxTokens ?? 1200
+              ...groqModelTuning(model, options.maxTokens ?? 1200)
             },
             {
               headers: {
@@ -2465,7 +2462,14 @@ async function handleGroupCommand(jid, message, sender, command, args) {
       }
     } catch (error) {
       logger.warn({ err: error }, 'Échec de Xadd');
-      await sendReply(jid, `Impossible d’ajouter ce numéro. Détail : ${error?.message || 'erreur inconnue'}.`, message);
+      const reason = String(error?.message || 'erreur inconnue');
+      await sendReply(
+        jid,
+        /not-authorized|forbidden/i.test(reason)
+          ? '⛔ WhatsApp refuse l’ajout : le numéro du bot n’est pas administrateur de ce groupe. Nomme-le admin, puis réessaie.'
+          : `Impossible d’ajouter ce numéro. Détail : ${reason}.`,
+        message
+      );
     }
 
     return true;
@@ -5889,27 +5893,35 @@ function insightOnCooldown(jid, sender, key) {
   return false;
 }
 
+// Modèles Groq actuels (Llama 3.3 70B, Qwen3 32B, Llama 4 Scout et Maverick sont retirés ou en voie de l'être)
 const GROQ_FALLBACK_MODELS = [
-  'llama-3.3-70b-versatile',
-  'meta-llama/llama-4-scout-17b-16e-instruct',
-  'qwen/qwen3-32b',
-  'llama-3.1-8b-instant'
+  'openai/gpt-oss-120b',
+  'qwen/qwen3.6-27b',
+  'openai/gpt-oss-20b',
+  'llama-3.1-8b-instant',
+  'llama-3.3-70b-versatile'
 ];
+
+// gpt-oss « réfléchit » avant de répondre : on limite la réflexion et on garde de la place pour la réponse
+function groqModelTuning(model, maxTokens) {
+  if (/gpt-oss/i.test(String(model))) return { reasoning_effort: 'low', max_tokens: Math.max(maxTokens, 1500) };
+  return { max_tokens: maxTokens };
+}
 
 async function groqChat(messages, { model = CONFIG.groqModel, maxTokens = 800, temperature = 0.4, timeout = 40000 } = {}) {
   const isVision = Array.isArray(messages?.[0]?.content);
   const candidates = isVision
-    ? [model, 'meta-llama/llama-4-scout-17b-16e-instruct', 'meta-llama/llama-4-maverick-17b-128e-instruct']
+    ? [model, 'qwen/qwen3.6-27b', 'meta-llama/llama-4-scout-17b-16e-instruct']
     : [model, ...GROQ_FALLBACK_MODELS];
 
-  const models = [...new Set(candidates)].filter(m => m && !/gpt-oss/i.test(m));
+  const models = [...new Set(candidates)].filter(Boolean);
   let lastError = null;
 
   for (const m of models) {
     try {
       const res = await axios.post(
         'https://api.groq.com/openai/v1/chat/completions',
-        { model: m, messages, temperature, max_tokens: maxTokens },
+        { model: m, messages, temperature, ...groqModelTuning(m, maxTokens) },
         { headers: { Authorization: `Bearer ${CONFIG.groqKey}` }, timeout }
       );
       const out = String(res.data?.choices?.[0]?.message?.content || '')
@@ -5922,7 +5934,7 @@ async function groqChat(messages, { model = CONFIG.groqModel, maxTokens = 800, t
     } catch (err) {
       lastError = err;
       const status = err?.response?.status;
-      if (status === 429 || status === 404 || status >= 500) continue;
+      if (status === 429 || status === 404 || status === 400 || status >= 500) continue;
       throw err;
     }
   }
@@ -6010,8 +6022,9 @@ Règles : n'invente rien ; paraphrase, ne recopie pas de messages entiers ; n'é
       message
     );
   } catch (error) {
-    logger.warn({ error: error?.message }, 'Xresume : échec.');
-    await sendReply(jid, '⚠️ Je n’arrive pas à produire le résumé pour le moment. Réessaie dans un instant.', message);
+    logger.warn({ error: describeApiError(error) }, 'Xresume : échec.');
+    const why = isOwnerMessage(message) ? `\n_Détail : ${describeApiError(error)}_` : '';
+    await sendReply(jid, `⚠️ Je n’arrive pas à produire le résumé pour le moment. Réessaie dans un instant.${why}`, message);
   }
 }
 
@@ -6197,7 +6210,7 @@ const SOURCE_VISION_PROMPT = `Analyse cette image envoyée dans un groupe WhatsA
 N'invente rien : si tu n'es pas sûr de l'œuvre, laisse "titre" vide. Pour un fanart, indique que c'est un fanart.`;
 
 async function analyzeImageWithVision(imageBuffer, mime = 'image/jpeg', prompt = SOURCE_VISION_PROMPT) {
-  const model = cleanEnv(process.env.GROQ_VISION_MODEL) || 'meta-llama/llama-4-scout-17b-16e-instruct';
+  const model = cleanEnv(process.env.GROQ_VISION_MODEL) || 'qwen/qwen3.6-27b';
   const raw = await groqChat(
     [
       {
@@ -6376,16 +6389,116 @@ async function handleSourceCommand(jid, message, sender) {
 }
 
 
+// --- Xdiag : teste tous les services d'IA et de recherche et dit ce qui ne va pas
+async function handleDiagCommand(jid, message) {
+  await sendReply(jid, '🩺 Diagnostic en cours...', message);
+  const lines = ['🩺 *Diagnostic des services*', ''];
+
+  // Groq
+  if (!CONFIG.groqKey) lines.push('❌ Groq : clé absente (GROQ_API_KEY)');
+  else {
+    try {
+      await groqChat([{ role: 'user', content: 'Réponds uniquement : OK' }], { maxTokens: 20, temperature: 0, timeout: 20000 });
+      lines.push(`✅ Groq (texte) : ${CONFIG.groqModel}`);
+    } catch (error) {
+      lines.push(`❌ Groq (texte) : ${describeApiError(error)}`);
+    }
+    try {
+      const res = await axios.get(`${GROQ_BASE}/models`, { headers: { Authorization: `Bearer ${CONFIG.groqKey}` }, timeout: 10000 });
+      const ids = (res.data?.data || []).map(m => m.id).filter(id => !/whisper|guard|tts|audio/i.test(id));
+      lines.push(`   Modèles Groq disponibles : ${ids.slice(0, 8).join(', ')}${ids.length > 8 ? '…' : ''}`);
+    } catch (error) {
+      lines.push(`   Liste des modèles Groq : ${describeApiError(error)}`);
+    }
+  }
+
+  // Gemini
+  if (!CONFIG.geminiKey) lines.push('❌ Gemini : clé absente (GEMINI_API_KEY)');
+  else {
+    try {
+      await geminiGenerate([{ text: 'Réponds uniquement : OK' }], { json: false, maxTokens: 20, timeout: 20000 });
+      lines.push(`✅ Gemini : ${lastGeminiModel}`);
+    } catch (error) {
+      lines.push(`❌ Gemini : ${describeApiError(error)}`);
+    }
+  }
+
+  // SerpApi (la consultation du compte ne consomme aucune recherche)
+  if (!CONFIG.serpApiKey) lines.push('❌ SerpApi : clé absente (SERPAPI_API_KEY)');
+  else {
+    try {
+      const res = await axios.get('https://serpapi.com/account.json', { params: { api_key: CONFIG.serpApiKey }, timeout: 15000 });
+      const d = res.data || {};
+      lines.push(`✅ SerpApi : ${d.plan_name || 'plan inconnu'} • recherches restantes : ${d.total_searches_left ?? d.plan_searches_left ?? '?'}`);
+    } catch (error) {
+      lines.push(`❌ SerpApi : ${describeApiError(error)}`);
+    }
+  }
+
+  // ElevenLabs
+  if (!elevenLabsConfigured()) lines.push('➖ ElevenLabs : non configuré (ELEVENLABS_API_KEY + ELEVENLABS_VOICE_ID)');
+  else {
+    const headers = { 'xi-api-key': ELEVEN_CONFIG.key };
+    try {
+      const res = await axios.get('https://api.elevenlabs.io/v1/user/subscription', { headers, timeout: 15000 });
+      const d = res.data || {};
+      lines.push(`✅ ElevenLabs : plan ${d.tier || '?'} • ${d.character_count ?? '?'} / ${d.character_limit ?? '?'} caractères utilisés`);
+    } catch (error) {
+      lines.push(`⚠️ ElevenLabs (abonnement) : ${describeApiError(error)}`);
+    }
+    try {
+      await axios.get(`https://api.elevenlabs.io/v1/voices/${encodeURIComponent(ELEVEN_CONFIG.voiceId)}`, { headers, timeout: 15000 });
+      lines.push('✅ ElevenLabs : voix trouvée');
+    } catch (error) {
+      lines.push(`❌ ElevenLabs (voix) : ${describeApiError(error)}`);
+    }
+    if (!elevenLabsAvailable()) lines.push(`⏸️ ElevenLabs en pause automatique (${elevenLastError || 'erreur'})`);
+  }
+
+  // trace.moe
+  try {
+    const res = await axios.get('https://api.trace.moe/me', { timeout: 10000 });
+    const left = Number(res.data?.quota) - Number(res.data?.quotaUsed);
+    lines.push(`✅ trace.moe : ${Number.isFinite(left) ? `${left} requêtes restantes ce mois` : 'accessible'}`);
+  } catch (error) {
+    lines.push(`❌ trace.moe : ${describeApiError(error)}`);
+  }
+
+  lines.push(cleanEnv(process.env.SAUCENAO_KEY) ? '✅ SauceNAO : clé présente' : '➖ SauceNAO : pas de clé (facultatif)');
+
+  // Voix
+  let edge = 'installé';
+  try {
+    await import('msedge-tts');
+  } catch {
+    edge = 'NON installé (voix Google de repli)';
+  }
+  lines.push(`🎙️ Voix : msedge-tts ${edge} • dernier vocal : ${lastVoiceEngine}`);
+  lines.push(`🧠 Questions IA : ${quizAiDisabled() ? 'désactivées' : 'actives'}`);
+
+  await sendReply(jid, lines.join('\n'), message);
+}
+
 // --- Xlens : analyse complète d'une image (œuvre, personnages, scène, texte) en croisant plusieurs moteurs
 // Gemini Vision (image envoyée en base64, sans hébergement) + Google Lens (SerpApi) + trace.moe (+ SauceNAO si la clé existe)
 // Variables : GEMINI_API_KEY, GEMINI_VISION_MODEL (défaut gemini-2.5-flash), SERPAPI_API_KEY. Sans clé Gemini : repli sur Groq Vision.
 
+let lastGeminiModel = 'aucun appel réussi depuis le démarrage';
+
 // Message d'erreur lisible pour une API (code HTTP + détail)
 function describeApiError(error) {
   const status = error?.response?.status;
-  const raw = error?.response?.data?.error;
+  let body = error?.response?.data;
+  if (Buffer.isBuffer(body) || body instanceof ArrayBuffer) {
+    try {
+      body = JSON.parse(Buffer.from(body).toString('utf8'));
+    } catch {
+      body = null;
+    }
+  }
+  const raw = body?.error ?? body?.detail;
   const detail = typeof raw === 'string' ? raw : raw?.message || error?.message || 'erreur';
-  return `${status ? `${status} ` : ''}${String(detail).replace(/\s+/g, ' ').slice(0, 110)}`;
+  return `${status ? `${status} ` : ''}${String(detail).replace(/\s+/g, ' ').slice(0, error?.response ? 110 : 260)}`;
 }
 
 // Essaie plusieurs modèles Gemini : celui de GEMINI_VISION_MODEL, puis des modèles de secours (quotas séparés)
@@ -6415,6 +6528,7 @@ async function geminiGenerate(parts, { maxTokens = 1800, json = true, timeout = 
         const why = res.data?.promptFeedback?.blockReason || res.data?.candidates?.[0]?.finishReason || 'inconnue';
         throw new Error(`Gemini : réponse vide (${why})`);
       }
+      lastGeminiModel = model;
       return text;
     } catch (error) {
       lastError = error;
@@ -6442,6 +6556,8 @@ Règles : n'invente rien, laisse "titre" vide si tu n'es pas sûr. N'identifie J
 async function analyzeImageWithGemini(imageBuffer, mime = 'image/jpeg', question = '') {
   const prompt = buildLensVisionPrompt(question);
 
+  let geminiError = null;
+
   if (CONFIG.geminiKey) {
     try {
       const text = await geminiGenerate([
@@ -6452,35 +6568,99 @@ async function analyzeImageWithGemini(imageBuffer, mime = 'image/jpeg', question
       if (!parsed) throw new Error('Réponse Gemini illisible.');
       return { ...parsed, engine: 'Gemini Vision' };
     } catch (error) {
-      logger.warn(
-        { status: error?.response?.status, error: error?.message },
-        'Xlens : Gemini Vision indisponible, repli sur Groq Vision.'
-      );
+      geminiError = error;
+      logger.warn({ error: describeApiError(error) }, 'Xlens : Gemini Vision indisponible, repli sur Groq Vision.');
       if (!CONFIG.groqKey) throw error;
     }
   }
 
   // Repli automatique sur Groq Vision (aussi utilisé quand GEMINI_API_KEY est absente)
-  const parsed = await analyzeImageWithVision(imageBuffer, mime, prompt);
-  return { ...parsed, engine: 'Groq Vision' };
+  try {
+    const parsed = await analyzeImageWithVision(imageBuffer, mime, prompt);
+    return { ...parsed, engine: 'Groq Vision' };
+  } catch (error) {
+    if (geminiError) throw new Error(`Gemini : ${describeApiError(geminiError)} | Groq : ${describeApiError(error)}`);
+    throw error;
+  }
 }
 
-// Déduit l'œuvre depuis les pages Google Lens (Groq, sinon Gemini)
+// Mots trop généraux pour identifier une œuvre dans les titres de pages web
+const LENS_GENERIC_WORDS = new Set([
+  'anime', 'animes', 'manga', 'mangas', 'manhwa', 'manhua', 'webtoon', 'wallpaper', 'wallpapers', 'picture', 'pictures',
+  'profile', 'pics', 'pic', 'photo', 'photos', 'image', 'images', 'ideas', 'idea', 'idees', 'check', 'out', 'fan', 'art',
+  'fanart', 'character', 'characters', 'personnage', 'personnages', 'personajes', 'episode', 'episodes', 'season', 'saison',
+  'official', 'officiel', 'wiki', 'fandom', 'pinterest', 'reddit', 'youtube', 'crunchyroll', 'netflix', 'best', 'top',
+  'cute', 'gif', 'gifs', 'tumblr', 'twitter', 'instagram', 'facebook', 'imgur', 'anyone', 'have', 'does', 'from', 'the',
+  'and', 'for', 'with', 'you', 'your', 'this', 'that', 'what', 'why', 'how', 'who', 'are', 'was', 'were', 'all', 'new',
+  'more', 'free', 'download', 'fond', 'ecran', 'pour', 'dans', 'avec', 'sur', 'les', 'des', 'par', 'wallpaperaccess',
+  'wallpapercave', 'alphacoders', 'zerochan', 'pixiv', 'deviantart', 'aesthetic', 'edit', 'edits', 'cosplay', 'meme',
+  'memes', 'screenshot', 'screenshots', 'scene', 'scenes', 'quotes', 'quote', 'icons', 'icon', 'banner', 'cover', 'covers'
+]);
+
+// Sans IA : un nom qui revient dans plusieurs titres de pages similaires est très probablement l'œuvre
+function inferWorkHeuristic(matches) {
+  const docs = (matches || []).map(m =>
+    normalizeLoose(m.title)
+      .split(' ')
+      .filter(w => w.length >= 3 && !LENS_GENERIC_WORDS.has(w) && !QUIZ_STOPWORDS.has(w))
+  );
+
+  const grams = new Map();
+  docs.forEach(words => {
+    const seen = new Set();
+    for (let n = 4; n >= 2; n--) {
+      for (let i = 0; i + n <= words.length; i++) {
+        const gram = words.slice(i, i + n).join(' ');
+        if (seen.has(gram)) continue;
+        seen.add(gram);
+        const entry = grams.get(gram) || { docs: 0, n };
+        entry.docs++;
+        grams.set(gram, entry);
+      }
+    }
+  });
+
+  let best = null;
+  for (const [gram, entry] of grams) {
+    if (entry.docs < 2) continue;
+    if (!best || entry.docs > best.docs || (entry.docs === best.docs && entry.n > best.n)) best = { gram, ...entry };
+  }
+  if (!best) return null;
+
+  const titre = best.gram.replace(/\b\p{L}/gu, c => c.toUpperCase());
+  return { titre, type: '', certitude: Math.min(80, 60 + (best.docs - 2) * 8), source: 'recoupement des titres' };
+}
+
+// Déduit l'œuvre depuis les pages Google Lens : IA (Groq puis Gemini), sinon recoupement des titres
 async function inferWorkForLens(matches) {
   if (!matches?.length) return null;
-  if (CONFIG.groqKey) return inferWorkFromLens(matches);
-  if (!CONFIG.geminiKey) return null;
+  let result = null;
 
-  const list = matches.map((m, i) => `${i + 1}. ${m.title} (${m.source})`).join('\n');
-  const text = await geminiGenerate(
-    [
-      {
-        text: `Titres de pages web visuellement proches d'une image :\n${list}\n\nDéduis le titre de l'œuvre (animé, manga, manhwa/webtoon, jeu, film, série...) UNIQUEMENT si plusieurs résultats concordent. Ne nomme jamais une personne réelle. Réponds en JSON : {"titre":"","type":"","certitude":0}. Si rien n'est clair, laisse "titre" vide.`
-      }
-    ],
-    { maxTokens: 300, timeout: 25000 }
-  );
-  return parseJsonLoose(text);
+  try {
+    if (CONFIG.groqKey) result = await inferWorkFromLens(matches);
+  } catch (error) {
+    logger.warn({ error: describeApiError(error) }, 'Xlens : déduction Groq impossible.');
+  }
+
+  if ((!result || !result.titre) && CONFIG.geminiKey) {
+    try {
+      const list = matches.map((m, i) => `${i + 1}. ${m.title} (${m.source})`).join('\n');
+      const text = await geminiGenerate(
+        [
+          {
+            text: `Titres de pages web visuellement proches d'une image :\n${list}\n\nDéduis le titre de l'œuvre (animé, manga, manhwa/webtoon, jeu, film, série...) UNIQUEMENT si plusieurs résultats concordent. Ne nomme jamais une personne réelle. Réponds en JSON : {"titre":"","type":"","certitude":0}. Si rien n'est clair, laisse "titre" vide.`
+          }
+        ],
+        { maxTokens: 300, timeout: 25000 }
+      );
+      result = parseJsonLoose(text);
+    } catch (error) {
+      logger.warn({ error: describeApiError(error) }, 'Xlens : déduction Gemini impossible.');
+    }
+  }
+
+  if (result?.titre && Number(result.certitude) >= 60) return result;
+  return inferWorkHeuristic(matches) || result;
 }
 
 function lensTitlesMatch(a, b) {
@@ -6875,7 +7055,7 @@ async function synthesizeSegment(segment) {
 }
 
 // Assemble les segments avec des silences naturels et encode en note vocale WhatsApp (OGG/Opus)
-async function assembleVoiceNote(parts) {
+async function assembleVoiceNote(parts, options = {}) {
   const { execFile } = await import('child_process');
   const { promisify } = await import('util');
   const run = promisify(execFile);
@@ -6899,8 +7079,9 @@ async function assembleVoiceNote(parts) {
           `[${i}:a]aresample=24000,aformat=channel_layouts=mono,apad=pad_dur=${(Math.max(0, p.pauseMs) / 1000).toFixed(2)}[a${i}]`
       )
       .join(';');
-    const fx =
-      cleanEnv(process.env.VOICE_FX) === '0'
+    const fx = options.light
+      ? 'loudnorm=I=-16:TP=-1.5:LRA=11,aresample=24000'
+      : cleanEnv(process.env.VOICE_FX) === '0'
         ? 'anull'
         : 'highpass=f=70,equalizer=f=170:t=q:w=1.2:g=4,equalizer=f=3000:t=q:w=1:g=1.5,acompressor=threshold=-20dB:ratio=3:attack=5:release=80:makeup=2,loudnorm=I=-14:TP=-1.5:LRA=9,aresample=24000';
     const concat = `${parts.map((_, i) => `[a${i}]`).join('')}concat=n=${parts.length}:v=0:a=1[cat];[cat]${fx}[out]`;
@@ -6945,12 +7126,125 @@ async function reactToMessage(jid, message, emoji) {
   }
 }
 
+// --- ElevenLabs : la voix personnelle de Sitri-Nel (variables ELEVENLABS_API_KEY et ELEVENLABS_VOICE_ID)
+// Utilisée pour TOUS les vocaux (Xvoix, mode vocal, chant, miaulements, imitations). Si ElevenLabs échoue
+// (crédits épuisés, clé refusée...), le bot retombe automatiquement sur la voix Microsoft.
+const ELEVEN_CONFIG = {
+  get key() {
+    return cleanEnv(process.env.ELEVENLABS_API_KEY);
+  },
+  get voiceId() {
+    return cleanEnv(process.env.ELEVENLABS_VOICE_ID);
+  },
+  get model() {
+    return cleanEnv(process.env.ELEVENLABS_MODEL) || 'eleven_multilingual_v2';
+  },
+  get maxChars() {
+    return envNumber(process.env.ELEVENLABS_MAX_CHARS, 500); // économise tes crédits : 1 crédit par caractère
+  },
+  get stability() {
+    return envNumber(process.env.ELEVENLABS_STABILITY, 0.45);
+  },
+  get style() {
+    return envNumber(process.env.ELEVENLABS_STYLE, 0.3);
+  }
+};
+
+let elevenDisabledUntil = 0;
+let elevenCharsUsed = 0;
+let elevenLastError = '';
+
+function elevenLabsConfigured() {
+  return Boolean(ELEVEN_CONFIG.key && ELEVEN_CONFIG.voiceId);
+}
+
+function elevenLabsAvailable() {
+  return elevenLabsConfigured() && Date.now() >= elevenDisabledUntil;
+}
+
+// Texte envoyé à ElevenLabs (nettoyé, coupé en fin de phrase si trop long)
+function elevenSpeechText(text, { sing = false } = {}) {
+  const speech = (sing ? buildSingSegments(text).map(seg => seg.text).join(' ...\n') : prepareSpeechText(text)).trim();
+  if (!speech) return { speech: '', truncated: false };
+
+  const max = ELEVEN_CONFIG.maxChars;
+  if (speech.length <= max) return { speech, truncated: false };
+
+  const slice = speech.slice(0, max);
+  const cut = Math.max(slice.lastIndexOf('. '), slice.lastIndexOf('! '), slice.lastIndexOf('? '), slice.lastIndexOf('…'), slice.lastIndexOf('\n'));
+  const body = (cut > max * 0.5 ? slice.slice(0, cut + 1) : slice).trim();
+  return { speech: `${body} Je te laisse lire la suite.`, truncated: true };
+}
+
+async function synthesizeElevenLabs(speech, { sing = false } = {}) {
+  const model = ELEVEN_CONFIG.model;
+  const voice_settings = /v3/i.test(model)
+    ? { stability: 0.5 }
+    : {
+        stability: sing ? Math.min(0.35, ELEVEN_CONFIG.stability) : ELEVEN_CONFIG.stability,
+        similarity_boost: 0.8,
+        style: sing ? Math.max(0.55, ELEVEN_CONFIG.style) : ELEVEN_CONFIG.style,
+        use_speaker_boost: true
+      };
+
+  const res = await axios.post(
+    `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(ELEVEN_CONFIG.voiceId)}`,
+    { text: speech, model_id: model, voice_settings },
+    {
+      params: { output_format: 'mp3_44100_128' },
+      headers: { 'xi-api-key': ELEVEN_CONFIG.key, 'Content-Type': 'application/json', Accept: 'audio/mpeg' },
+      responseType: 'arraybuffer',
+      timeout: 45000
+    }
+  );
+
+  const audio = Buffer.from(res.data);
+  if (audio.length < 500) throw new Error('ElevenLabs : audio vide.');
+  elevenCharsUsed += speech.length;
+  return audio;
+}
+
+function handleElevenError(error) {
+  const status = error?.response?.status;
+  const detail = describeApiError(error);
+  elevenLastError = detail;
+  logger.warn({ detail }, 'ElevenLabs indisponible, voix Microsoft utilisée.');
+
+  // Clé refusée ou crédits épuisés : pause de 6 h ; voix introuvable ou requête refusée : pause de 30 min
+  if (status === 401 || status === 402 || /quota|credit/i.test(detail)) elevenDisabledUntil = Date.now() + 6 * 3600 * 1000;
+  else if (status === 400 || status === 404 || status === 422) elevenDisabledUntil = Date.now() + 30 * 60 * 1000;
+}
+
 async function sendVoiceReply(jid, text, quoted = null, options = {}) {
   try {
     await sock?.sendPresenceUpdate('recording', jid).catch(() => {});
   } catch {}
 
   try {
+    // 1) ElevenLabs (voix personnelle de Sitri-Nel)
+    if (elevenLabsAvailable()) {
+      try {
+        const { speech, truncated: elevenCut } = elevenSpeechText(text, { sing: Boolean(options.sing) });
+        if (speech) {
+          const mp3 = await synthesizeElevenLabs(speech, { sing: Boolean(options.sing) });
+          const note = await assembleVoiceNote([{ buffer: mp3, pauseMs: 0 }], { light: true });
+          if (note) {
+            lastVoiceEngine = `ElevenLabs (voix ${ELEVEN_CONFIG.voiceId.slice(0, 6)}…)`;
+            await sock.sendMessage(
+              jid,
+              { audio: note, mimetype: 'audio/ogg; codecs=opus', ptt: true },
+              quoted ? { quoted } : {}
+            );
+            if (elevenCut && options.fullTextIfCut) await sendReply(jid, text, quoted);
+            return;
+          }
+        }
+      } catch (error) {
+        handleElevenError(error);
+      }
+    }
+
+    // 2) Repli : voix Microsoft (puis Google)
     const { segments, truncated } = splitSpeechSegments(text, { sing: Boolean(options.sing) });
     if (!segments.length) return sendReply(jid, text, quoted);
 
@@ -7986,9 +8280,7 @@ function isQuizAnswerCorrect(submitted, question) {
 // --- Génération des questions
 
 async function groqJson(prompt, maxTokens = 3500, temperature = 0.6) {
-  const models = [...new Set([CONFIG.groqModel, ...GROQ_FALLBACK_MODELS])].filter(
-    m => m && !/gpt-oss/i.test(m)
-  );
+  const models = [...new Set([CONFIG.groqModel, ...GROQ_FALLBACK_MODELS])].filter(Boolean);
   let lastError = null;
 
   for (const m of models) {
@@ -8005,7 +8297,7 @@ async function groqJson(prompt, maxTokens = 3500, temperature = 0.6) {
             { role: 'user', content: prompt }
           ],
           temperature,
-          max_tokens: maxTokens,
+          ...groqModelTuning(m, maxTokens),
           response_format: { type: 'json_object' }
         },
         { headers: { Authorization: `Bearer ${CONFIG.groqKey}` }, timeout: 45000 }
@@ -8546,7 +8838,7 @@ function quizLevelInstruction(category, level) {
 // Groq : uniquement des gros modèles (les petits inventent des questions absurdes)
 async function groqStrongJson(prompt, maxTokens = 2500, temperature = 0) {
   const models = [
-    ...new Set([cleanEnv(process.env.GROQ_VERIFY_MODEL), 'llama-3.3-70b-versatile', 'meta-llama/llama-4-scout-17b-16e-instruct'])
+    ...new Set([cleanEnv(process.env.GROQ_VERIFY_MODEL), 'openai/gpt-oss-120b', 'qwen/qwen3.6-27b', 'llama-3.3-70b-versatile'])
   ].filter(Boolean);
   let lastError = null;
 
@@ -8561,7 +8853,7 @@ async function groqStrongJson(prompt, maxTokens = 2500, temperature = 0) {
             { role: 'user', content: prompt }
           ],
           temperature,
-          max_tokens: maxTokens,
+          ...groqModelTuning(model, maxTokens),
           response_format: { type: 'json_object' }
         },
         { headers: { Authorization: `Bearer ${CONFIG.groqKey}` }, timeout: 45000 }
@@ -8570,7 +8862,7 @@ async function groqStrongJson(prompt, maxTokens = 2500, temperature = 0) {
     } catch (error) {
       lastError = error;
       const status = error?.response?.status;
-      if (status === 429 || status === 404 || status >= 500) continue;
+      if (status === 429 || status === 404 || status === 400 || status >= 500) continue;
       throw error;
     }
   }
@@ -9736,7 +10028,7 @@ const KNOWN_COMMANDS = new Set([
   'img', 'play', 'video', 's', 'v', 'xi', 'reveal',
   'tag', 'tagall', 'htag', 'hidetag', 'onlyadmin', 'kick', 'add', 'annonce', 'clear',
   'on', 'off', 'restart', 'upt', 'menu', 'models',
-  'start', 'recap', 'tab', 'end', 'kayon', 'kayoff', 'resume', 'source', 'lens', 'voix', 'firewall', 'block', 'unblock'
+  'start', 'recap', 'tab', 'end', 'kayon', 'kayoff', 'resume', 'source', 'lens', 'voix', 'firewall', 'block', 'unblock', 'diag'
 ]);
 
 const COMMAND_ALIASES = { bloquer: 'block', debloquer: 'unblock', parefeu: 'firewall', antiban: 'firewall', ban: 'kick', spy: 'syp', synopsis: 'syp', sypnosis: 'syp', i: 'xi' };
@@ -9883,6 +10175,15 @@ async function processCommand(message) {
     return;
   }
 
+  if (command === 'diag') {
+    if (!ownerCommand) {
+      await sendReply(jid, '⛔ Cette commande est réservée à KAY≈DEN.', message);
+      return;
+    }
+    await handleDiagCommand(jid, message);
+    return;
+  }
+
   if (command === 'block' || command === 'unblock') {
     if (!ownerCommand) {
       await sendReply(jid, '⛔ Cette commande est réservée à KAY≈DEN.', message);
@@ -9948,7 +10249,7 @@ async function processCommand(message) {
     if (sub === 'info') {
       await sendReply(
         jid,
-        `🎙️ *Voix de Sitri-Nel*\n• Dernier vocal : ${lastVoiceEngine}\n• Voix demandées : ${VOICE_CONFIG.names.join(' > ')}\n• Hauteur : ${VOICE_CONFIG.pitch} Hz • Vitesse : ${VOICE_CONFIG.rate} %\n• Réglages : VOICE_NAME, VOICE_PITCH_HZ, VOICE_RATE_PCT (VOICE_FX=0 désactive le traitement du son)`,
+        `🎙️ *Voix de Sitri-Nel*\n• Dernier vocal : ${lastVoiceEngine}\n• ElevenLabs : ${elevenLabsConfigured() ? (elevenLabsAvailable() ? 'actif' : `en pause (${elevenLastError || 'erreur'})`) : 'non configuré (ELEVENLABS_API_KEY + ELEVENLABS_VOICE_ID)'} • caractères envoyés depuis le démarrage : ${elevenCharsUsed}\n• Voix demandées : ${VOICE_CONFIG.names.join(' > ')}\n• Hauteur : ${VOICE_CONFIG.pitch} Hz • Vitesse : ${VOICE_CONFIG.rate} %\n• Réglages : VOICE_NAME, VOICE_PITCH_HZ, VOICE_RATE_PCT (VOICE_FX=0 désactive le traitement du son)`,
         message
       );
       return;
