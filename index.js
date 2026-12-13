@@ -7366,11 +7366,12 @@ async function transcribeVoiceNote(buffer, mime = 'audio/ogg') {
     try {
       const text = await run();
       if (text) return text;
-      errors.push(`${name} : transcription vide`);
     } catch (error) {
       errors.push(`${name} : ${describeApiError(error).slice(0, 90)}`);
     }
   }
+  // Aucun moteur n'a planté mais rien n'a été entendu (silence, bruit) : transcription vide
+  if (!errors.length) return '';
   throw new Error(errors.join(' | '));
 }
 
