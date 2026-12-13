@@ -103,6 +103,7 @@ const CONFIG = {
   tursoToken: cleanEnv(process.env.TURSO_AUTH_TOKEN),
   serpApiKey: cleanEnv(process.env.SERPAPI_API_KEY || process.env.SERPAPI_KEY),
   geminiKey: cleanEnv(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY),
+  openrouterKey: cleanEnv(process.env.OPENROUTER_API_KEY),
   tavilyKey: cleanEnv(process.env.TAVILY_API_KEY),
   serperKey: cleanEnv(process.env.SERPER_API_KEY),
   pixabayKey: cleanEnv(process.env.PIXABAY_API_KEY),
@@ -379,7 +380,14 @@ async function initDatabase(force = false) {
           ts INTEGER NOT NULL
         )`,
       `CREATE INDEX IF NOT EXISTS idx_group_lines_jid
-        ON group_lines(jid, id)`
+        ON group_lines(jid, id)`,
+      `CREATE TABLE IF NOT EXISTS sfx_cache (
+          kind TEXT NOT NULL,
+          variant INTEGER NOT NULL,
+          audio TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          PRIMARY KEY (kind, variant)
+        )`
     ];
 
     if (USE_TURSO) {
@@ -5911,7 +5919,7 @@ function groqModelTuning(model, maxTokens) {
 async function groqChat(messages, { model = CONFIG.groqModel, maxTokens = 800, temperature = 0.4, timeout = 40000 } = {}) {
   const isVision = Array.isArray(messages?.[0]?.content);
   const candidates = isVision
-    ? [model, 'qwen/qwen3.6-27b', 'meta-llama/llama-4-scout-17b-16e-instruct']
+    ? [model, 'qwen/qwen3.6-27b']
     : [model, ...GROQ_FALLBACK_MODELS];
 
   const models = [...new Set(candidates)].filter(Boolean);
@@ -6144,25 +6152,61 @@ async function uploadTempImage(imageBuffer, mime = 'image/jpeg') {
 }
 
 // Google Lens (via SerpAPI : SERPAPI_KEY, 100 recherches gratuites par mois)
-async function searchGoogleLens(imageBuffer, mime = 'image/jpeg') {
-  const key = CONFIG.serpApiKey;
-  if (!key) return null;
-
-  const imageUrl = await uploadTempImage(imageBuffer, mime);
-  const res = await axios.get('https://serpapi.com/search.json', {
-    params: { engine: 'google_lens', url: imageUrl, api_key: key, hl: 'fr' },
-    timeout: 45000
-  });
-
-  const matches = Array.isArray(res.data?.visual_matches) ? res.data.visual_matches : [];
-  return matches
+function normalizeLensMatches(list) {
+  return (Array.isArray(list) ? list : [])
     .slice(0, 12)
     .map(m => ({
       title: String(m.title || '').slice(0, 140),
-      source: String(m.source || '').slice(0, 40),
-      link: String(m.link || '').slice(0, 300)
+      source: String(m.source || m.domain || '').slice(0, 40),
+      link: String(m.link || m.url || '').slice(0, 300)
     }))
     .filter(m => m.title);
+}
+
+async function lensViaSerpApi(imageUrl) {
+  const res = await axios.get('https://serpapi.com/search.json', {
+    params: { engine: 'google_lens', url: imageUrl, api_key: CONFIG.serpApiKey, hl: 'fr' },
+    timeout: 45000
+  });
+  return normalizeLensMatches(res.data?.visual_matches);
+}
+
+// Serper.dev : POST /lens (2 500 requêtes gratuites à l'inscription, 3 crédits par recherche)
+async function lensViaSerper(imageUrl) {
+  const res = await axios.post(
+    'https://google.serper.dev/lens',
+    { url: imageUrl, gl: 'fr', hl: 'fr' },
+    { headers: { 'X-API-KEY': CONFIG.serperKey, 'Content-Type': 'application/json' }, timeout: 45000 }
+  );
+  const d = res.data || {};
+  return normalizeLensMatches(d.organic || d.visual_matches || d.results || d.matches);
+}
+
+async function searchGoogleLens(imageBuffer, mime = 'image/jpeg') {
+  if (!CONFIG.serpApiKey && !CONFIG.serperKey) return null;
+
+  const imageUrl = await uploadTempImage(imageBuffer, mime);
+  let firstError = null;
+
+  if (CONFIG.serpApiKey) {
+    try {
+      return await lensViaSerpApi(imageUrl);
+    } catch (error) {
+      firstError = error;
+      logger.warn({ error: describeApiError(error) }, 'Xlens : SerpApi indisponible.');
+    }
+  }
+
+  if (CONFIG.serperKey) {
+    try {
+      return await lensViaSerper(imageUrl);
+    } catch (error) {
+      if (firstError) throw new Error(`SerpApi : ${describeApiError(firstError).slice(0, 90)} | Serper : ${describeApiError(error).slice(0, 90)}`);
+      throw error;
+    }
+  }
+
+  throw firstError;
 }
 
 function parseJsonLoose(raw) {
@@ -6405,8 +6449,11 @@ async function handleDiagCommand(jid, message) {
     }
     try {
       const res = await axios.get(`${GROQ_BASE}/models`, { headers: { Authorization: `Bearer ${CONFIG.groqKey}` }, timeout: 10000 });
-      const ids = (res.data?.data || []).map(m => m.id).filter(id => !/whisper|guard|tts|audio/i.test(id));
+      const all = (res.data?.data || []).map(m => m.id);
+      const ids = all.filter(id => !/whisper|guard|tts|audio/i.test(id));
       lines.push(`   Modèles Groq disponibles : ${ids.slice(0, 8).join(', ')}${ids.length > 8 ? '…' : ''}`);
+      const stt = all.filter(id => /whisper/i.test(id));
+      lines.push(`   Écoute des vocaux (Groq) : ${stt.length ? stt.join(', ') : 'aucun modèle whisper (Gemini servira de secours)'}`);
     } catch (error) {
       lines.push(`   Liste des modèles Groq : ${describeApiError(error)}`);
     }
@@ -6434,6 +6481,19 @@ async function handleDiagCommand(jid, message) {
       lines.push(`❌ SerpApi : ${describeApiError(error)}`);
     }
   }
+
+  // OpenRouter (secours gratuit pour la vision) et Serper (secours de Google Lens)
+  if (!CONFIG.openrouterKey) lines.push('➖ OpenRouter : pas de clé (secours gratuit pour la vision)');
+  else {
+    try {
+      await axios.get('https://openrouter.ai/api/v1/auth/key', { headers: { Authorization: `Bearer ${CONFIG.openrouterKey}` }, timeout: 15000 });
+      const models = await listOpenRouterVisionModels().catch(() => []);
+      lines.push(`✅ OpenRouter : clé valide • modèles gratuits avec vision : ${models.length}`);
+    } catch (error) {
+      lines.push(`❌ OpenRouter : ${describeApiError(error)}`);
+    }
+  }
+  lines.push(CONFIG.serperKey ? '✅ Serper : clé présente (secours de Google Lens)' : '➖ Serper : pas de clé (facultatif)');
 
   // ElevenLabs
   if (!elevenLabsConfigured()) lines.push('➖ ElevenLabs : non configuré (ELEVENLABS_API_KEY + ELEVENLABS_VOICE_ID)');
@@ -6498,13 +6558,19 @@ function describeApiError(error) {
   }
   const raw = body?.error ?? body?.detail;
   const detail = typeof raw === 'string' ? raw : raw?.message || error?.message || 'erreur';
-  return `${status ? `${status} ` : ''}${String(detail).replace(/\s+/g, ' ').slice(0, error?.response ? 110 : 260)}`;
+  return `${status ? `${status} ` : ''}${String(detail).replace(/\s+/g, ' ').slice(0, error?.response ? 110 : 320)}`;
 }
 
 // Essaie plusieurs modèles Gemini : celui de GEMINI_VISION_MODEL, puis des modèles de secours (quotas séparés)
 async function geminiGenerate(parts, { maxTokens = 1800, json = true, timeout = 45000, temperature = 0.2 } = {}) {
   const models = [
-    ...new Set([cleanEnv(process.env.GEMINI_VISION_MODEL), 'gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-flash-latest'])
+    ...new Set([
+      cleanEnv(process.env.GEMINI_VISION_MODEL),
+      'gemini-2.5-flash',
+      'gemini-2.5-flash-lite',
+      'gemini-2.0-flash',
+      'gemini-flash-latest'
+    ])
   ].filter(Boolean);
   let lastError = null;
 
@@ -6553,10 +6619,75 @@ function buildLensVisionPrompt(question = '') {
 Règles : n'invente rien, laisse "titre" vide si tu n'es pas sûr. N'identifie JAMAIS une personne réelle d'après son visage : décris seulement la scène, les vêtements, le lieu et le texte visible. Tu peux nommer des personnages de fiction (animé, manga, jeux, films d'animation).`;
 }
 
+// OpenRouter : modèles GRATUITS qui comprennent les images (liste récupérée automatiquement, les plus gros d'abord)
+let openRouterVisionModels = null;
+let openRouterModelsAt = 0;
+
+async function listOpenRouterVisionModels() {
+  if (openRouterVisionModels && Date.now() - openRouterModelsAt < 6 * 3600 * 1000) return openRouterVisionModels;
+
+  const res = await axios.get('https://openrouter.ai/api/v1/models', { timeout: 15000 });
+  const size = id => Number((String(id).match(/(\d+)b/i) || [])[1]) || 0;
+
+  const models = (res.data?.data || [])
+    .filter(m => String(m.id).endsWith(':free') && (m.architecture?.input_modalities || []).includes('image'))
+    .sort((a, b) => size(b.id) - size(a.id) || (b.context_length || 0) - (a.context_length || 0))
+    .map(m => m.id);
+
+  openRouterVisionModels = models;
+  openRouterModelsAt = Date.now();
+  return models;
+}
+
+async function analyzeImageWithOpenRouter(imageBuffer, mime, prompt) {
+  const forced = cleanEnv(process.env.OPENROUTER_VISION_MODEL);
+  const models = forced ? [forced] : (await listOpenRouterVisionModels()).slice(0, 3);
+  if (!models.length) throw new Error('aucun modèle gratuit avec vision pour le moment');
+
+  let lastError = null;
+  for (const model of models) {
+    try {
+      const res = await axios.post(
+        'https://openrouter.ai/api/v1/chat/completions',
+        {
+          model,
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: prompt },
+                { type: 'image_url', image_url: { url: `data:${mime};base64,${imageBuffer.toString('base64')}` } }
+              ]
+            }
+          ],
+          temperature: 0.2,
+          max_tokens: 1200
+        },
+        {
+          headers: { Authorization: `Bearer ${CONFIG.openrouterKey}`, 'Content-Type': 'application/json', 'X-Title': 'Sitri-Nel' },
+          timeout: 60000
+        }
+      );
+      if (res.data?.error) throw new Error(String(res.data.error.message || 'erreur OpenRouter'));
+      const text = String(res.data?.choices?.[0]?.message?.content || '').replace(/<think>[\s\S]*?<\/think>/gi, '');
+      const parsed = parseJsonLoose(text);
+      if (!parsed) throw new Error('réponse illisible');
+      return parsed;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError;
+}
+
+// Analyse de l'image : Gemini, puis OpenRouter (gratuit), puis Groq
 async function analyzeImageWithGemini(imageBuffer, mime = 'image/jpeg', question = '') {
   const prompt = buildLensVisionPrompt(question);
-
-  let geminiError = null;
+  const errors = [];
+  const fail = (name, error) => {
+    errors.push(`${name} : ${describeApiError(error).slice(0, 90)}`);
+    logger.warn({ error: describeApiError(error) }, `Xlens : ${name} (vision) indisponible.`);
+  };
 
   if (CONFIG.geminiKey) {
     try {
@@ -6568,20 +6699,27 @@ async function analyzeImageWithGemini(imageBuffer, mime = 'image/jpeg', question
       if (!parsed) throw new Error('Réponse Gemini illisible.');
       return { ...parsed, engine: 'Gemini Vision' };
     } catch (error) {
-      geminiError = error;
-      logger.warn({ error: describeApiError(error) }, 'Xlens : Gemini Vision indisponible, repli sur Groq Vision.');
-      if (!CONFIG.groqKey) throw error;
+      fail('Gemini', error);
     }
   }
 
-  // Repli automatique sur Groq Vision (aussi utilisé quand GEMINI_API_KEY est absente)
-  try {
-    const parsed = await analyzeImageWithVision(imageBuffer, mime, prompt);
-    return { ...parsed, engine: 'Groq Vision' };
-  } catch (error) {
-    if (geminiError) throw new Error(`Gemini : ${describeApiError(geminiError)} | Groq : ${describeApiError(error)}`);
-    throw error;
+  if (CONFIG.openrouterKey) {
+    try {
+      return { ...(await analyzeImageWithOpenRouter(imageBuffer, mime, prompt)), engine: 'OpenRouter Vision' };
+    } catch (error) {
+      fail('OpenRouter', error);
+    }
   }
+
+  if (CONFIG.groqKey) {
+    try {
+      return { ...(await analyzeImageWithVision(imageBuffer, mime, prompt)), engine: 'Groq Vision' };
+    } catch (error) {
+      fail('Groq', error);
+    }
+  }
+
+  throw new Error(errors.length ? errors.join(' | ') : 'Aucune IA de vision configurée (GEMINI_API_KEY, OPENROUTER_API_KEY ou GROQ_API_KEY).');
 }
 
 // Mots trop généraux pour identifier une œuvre dans les titres de pages web
@@ -6802,10 +6940,12 @@ async function handleLensCommand(jid, message, sender, args = '', bare = false) 
   if (sauce) used.push('SauceNAO');
   const engines = used.length ? `Moteurs : ${used.join(', ')}` : 'Aucun moteur n’a répondu';
 
-  const hint =
-    isOwnerMessage(message) && (!CONFIG.geminiKey || !CONFIG.serpApiKey)
-      ? `ℹ️ Pour de meilleurs résultats, ajoute ${[!CONFIG.geminiKey && 'GEMINI_API_KEY', !CONFIG.serpApiKey && 'SERPAPI_API_KEY'].filter(Boolean).join(' et ')} dans tes variables.`
-      : '';
+  const tips = [];
+  if (!cleanEnv(process.env.SAUCENAO_KEY)) tips.push('SAUCENAO_KEY (gratuit, saucenao.com : manga, manhwa, illustrations)');
+  if (!CONFIG.serperKey) tips.push('SERPER_API_KEY (serper.dev, 2 500 requêtes gratuites : secours de Google Lens)');
+  if (!CONFIG.openrouterKey) tips.push('OPENROUTER_API_KEY (openrouter.ai : modèles gratuits avec vision)');
+  if (!CONFIG.geminiKey) tips.push('GEMINI_API_KEY');
+  const hint = isOwnerMessage(message) && tips.length && (failed.length || !vision) ? `ℹ️ Pour de meilleurs résultats, ajoute : ${tips.join(' • ')}.` : '';
 
   if (!vision && !lensMatches && !trace && !sauce) {
     await sendReply(jid, `🤔 Xlens : aucun moteur n’a pu analyser cette image pour le moment.\n${hint}`.trim(), message);
@@ -7126,6 +7266,199 @@ async function reactToMessage(jid, message, emoji) {
   }
 }
 
+// --- Notes vocales : Sitri-Nel écoute (transcription) puis répond en vocal
+// Elle répond UNIQUEMENT : dans ta conversation avec toi-même, à tes vocaux envoyés en privé au bot,
+// et aux vocaux envoyés EN RÉPONSE à l'un de ses messages. Les autres vocaux ne sont jamais écoutés.
+
+const botSentMessageIds = new Map();
+
+function rememberBotSentId(id) {
+  if (!id) return;
+  botSentMessageIds.set(id, Date.now());
+  if (botSentMessageIds.size > 1000) {
+    const oldest = [...botSentMessageIds.keys()].slice(0, 300);
+    for (const key of oldest) botSentMessageIds.delete(key);
+  }
+}
+
+function isSelfChat(jid) {
+  const n = normalizeJid(jid);
+  return Boolean(n && ((botJid && n === normalizeJid(botJid)) || (botLid && n === normalizeJid(botLid))));
+}
+
+async function transcribeWithGroq(buffer, mime) {
+  const models = [...new Set([cleanEnv(process.env.GROQ_STT_MODEL), 'whisper-large-v3-turbo', 'whisper-large-v3'])].filter(Boolean);
+  let lastError = null;
+
+  for (const model of models) {
+    try {
+      const form = new FormData();
+      form.append('file', new Blob([buffer], { type: mime }), 'voice.ogg');
+      form.append('model', model);
+      form.append('language', cleanEnv(process.env.STT_LANGUAGE) || 'fr');
+      form.append('response_format', 'json');
+      form.append('temperature', '0');
+
+      const res = await fetch(`${GROQ_BASE}/audio/transcriptions`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${CONFIG.groqKey}` },
+        body: form,
+        signal: AbortSignal.timeout(40000)
+      });
+      if (!res.ok) {
+        const error = new Error(`Groq STT ${res.status}`);
+        error.response = { status: res.status, data: await res.json().catch(() => null) };
+        throw error;
+      }
+      const data = await res.json();
+      return String(data?.text || '').trim();
+    } catch (error) {
+      lastError = error;
+      if ([401, 403].includes(error?.response?.status)) break;
+    }
+  }
+  throw lastError || new Error('Groq : transcription impossible.');
+}
+
+async function transcribeWithGemini(buffer, mime) {
+  const text = await geminiGenerate(
+    [
+      {
+        text: 'Transcris fidèlement ce message vocal (en français ou dans la langue parlée). Réponds uniquement par la transcription, sans commentaire ni guillemets.'
+      },
+      { inline_data: { mime_type: String(mime).split(';')[0] || 'audio/ogg', data: buffer.toString('base64') } }
+    ],
+    { json: false, maxTokens: 800, timeout: 45000 }
+  );
+  return text.trim();
+}
+
+async function transcribeWithElevenLabs(buffer, mime) {
+  const form = new FormData();
+  form.append('file', new Blob([buffer], { type: mime }), 'voice.ogg');
+  form.append('model_id', 'scribe_v1');
+
+  const res = await fetch('https://api.elevenlabs.io/v1/speech-to-text', {
+    method: 'POST',
+    headers: { 'xi-api-key': ELEVEN_CONFIG.key },
+    body: form,
+    signal: AbortSignal.timeout(45000)
+  });
+  if (!res.ok) {
+    const error = new Error(`ElevenLabs STT ${res.status}`);
+    error.response = { status: res.status, data: await res.json().catch(() => null) };
+    throw error;
+  }
+  const data = await res.json();
+  return String(data?.text || '').trim();
+}
+
+// Groq (Whisper), puis Gemini, puis ElevenLabs : le premier qui répond gagne
+async function transcribeVoiceNote(buffer, mime = 'audio/ogg') {
+  const engines = [];
+  if (CONFIG.groqKey) engines.push(['Groq', () => transcribeWithGroq(buffer, mime)]);
+  if (CONFIG.geminiKey) engines.push(['Gemini', () => transcribeWithGemini(buffer, mime)]);
+  if (elevenLabsConfigured()) engines.push(['ElevenLabs', () => transcribeWithElevenLabs(buffer, mime)]);
+  if (!engines.length) throw new Error('Aucune clé de transcription (GROQ_API_KEY, GEMINI_API_KEY ou ELEVENLABS_API_KEY).');
+
+  const errors = [];
+  for (const [name, run] of engines) {
+    try {
+      const text = await run();
+      if (text) return text;
+      errors.push(`${name} : transcription vide`);
+    } catch (error) {
+      errors.push(`${name} : ${describeApiError(error).slice(0, 90)}`);
+    }
+  }
+  throw new Error(errors.join(' | '));
+}
+
+// Répond à ce qui a été dit, toujours en vocal
+async function answerVoiceNote(jid, message, sender, prompt) {
+  const live = await tryAnswerClockOrWeather(prompt).catch(() => null);
+  if (live) {
+    await sendVoiceReply(jid, live, message);
+    return;
+  }
+
+  const intent = detectVoiceIntent(prompt);
+  if (intent) {
+    await handleVoiceIntent(jid, message, sender, prompt, intent);
+    return;
+  }
+
+  const rawReply = await askGroq(
+    `${prompt}\n\n(Réponds comme à l'oral : 1 à 4 phrases courtes et naturelles, sans liste, sans markdown.)`,
+    jid,
+    { senderJid: sender, pushName: message?.pushName || '' }
+  );
+  await sendVoiceReply(jid, rawReply, message);
+}
+
+const voiceNoteCooldowns = new Map();
+
+// Retourne true si le message était une note vocale gérée (ou volontairement ignorée)
+async function handleVoiceNote(jid, message) {
+  const audio = unwrapContent(message)?.audioMessage;
+  if (!audio) return false;
+
+  // Les vocaux envoyés par le bot lui-même ne sont jamais traités (sinon boucle infinie)
+  if (message.key?.id && botSentMessageIds.has(message.key.id)) return true;
+  if (isBotSleeping || !audio.ptt) return false;
+
+  const fromMe = Boolean(message.key?.fromMe);
+  const sender = getMessageSender(message);
+  const inSelfChat = fromMe && isSelfChat(jid);
+  const ownerInPrivate = !isGroupJid(jid) && !fromMe && isOwnerMessage(message);
+  const replyToBot = isReplyToBotMessage(message);
+
+  if (!(inSelfChat || ownerInPrivate || replyToBot)) return false;
+  if (replyToBot && isGroupJid(jid) && !(await canUseOrdinaryGroupCommand(jid, sender))) return false;
+
+  const last = voiceNoteCooldowns.get(sender) || 0;
+  if (Date.now() - last < 6000) return true;
+  voiceNoteCooldowns.set(sender, Date.now());
+
+  if (Number(audio.seconds) > 60) {
+    await sendReply(jid, '🎧 Ton vocal est trop long : 60 secondes maximum.', message);
+    return true;
+  }
+
+  reactToMessage(jid, message, '👂').catch(() => {});
+
+  let transcript = '';
+  try {
+    const buffer = await Baileys.downloadMediaMessage(message, 'buffer', {}, {
+      logger: baileysLogger,
+      reuploadRequest: sock.updateMediaMessage
+    });
+    if (!buffer?.length) throw new Error('Vocal vide.');
+    transcript = await transcribeVoiceNote(buffer, audio.mimetype || 'audio/ogg');
+  } catch (error) {
+    logger.warn({ error: describeApiError(error) }, 'Note vocale : transcription impossible.');
+    const why = isOwnerMessage(message) ? `\n_Détail : ${describeApiError(error)}_` : '';
+    await sendReply(jid, `🎧 Je n’arrive pas à écouter ce vocal pour le moment.${why}`, message);
+    return true;
+  }
+
+  if (!transcript) {
+    await sendReply(jid, '🎧 Je n’ai rien compris, tu peux répéter ?', message);
+    return true;
+  }
+
+  const prompt = transcript.replace(/^\s*(?:hey\s+|dis\s+)?sitri[\s-]*nel[\s,:.!?-]*/i, '').trim() || transcript;
+  logger.info({ jid, chars: transcript.length }, 'Note vocale transcrite.');
+
+  try {
+    await answerVoiceNote(jid, message, sender, prompt);
+  } catch (error) {
+    logger.warn({ error: describeApiError(error) }, 'Note vocale : réponse impossible.');
+    await sendReply(jid, '🎧 J’ai bien écouté, mais je n’arrive pas à répondre pour le moment.', message);
+  }
+  return true;
+}
+
 // --- ElevenLabs : la voix personnelle de Sitri-Nel (variables ELEVENLABS_API_KEY et ELEVENLABS_VOICE_ID)
 // Utilisée pour TOUS les vocaux (Xvoix, mode vocal, chant, miaulements, imitations). Si ElevenLabs échoue
 // (crédits épuisés, clé refusée...), le bot retombe automatiquement sur la voix Microsoft.
@@ -7215,6 +7548,164 @@ function handleElevenError(error) {
   else if (status === 400 || status === 404 || status === 422) elevenDisabledUntil = Date.now() + 30 * 60 * 1000;
 }
 
+// --- Bruitages réalistes (miaulement, aboiement...) générés par ElevenLabs, puis gardés en mémoire
+// Chaque son n'est généré qu'une fois (quelques variantes par animal) puis rejoué : les crédits ne sont dépensés qu'au départ.
+const SFX_LIBRARY = {
+  ronron: {
+    words: /ronron/,
+    duration: 4,
+    prompts: ['A domestic cat purring softly, close-up, realistic, no background noise', 'A cat purring contentedly, realistic, quiet room']
+  },
+  chat: {
+    words: /miaul|miaou|chaton|\bchats?\b|\bminou/,
+    duration: 3,
+    prompts: [
+      'A domestic cat meowing, close-up, clear and realistic, no background noise',
+      'A cat giving a long drawn-out meow, realistic, quiet room',
+      'A kitten meowing softly, realistic, close-up'
+    ]
+  },
+  chien: {
+    words: /aboi|aboy|wouf|\bchiens?\b|chiot/,
+    duration: 3,
+    prompts: ['A dog barking three times, realistic, outdoors, clear', 'A small dog barking excitedly, realistic, close-up', 'A big dog barking deeply, realistic']
+  },
+  loup: {
+    words: /\bloups?\b|hurle|hurlement/,
+    duration: 5,
+    prompts: ['A wolf howling at night, realistic, long howl, echo in the distance', 'A lone wolf howling, realistic, nature ambience']
+  },
+  lion: {
+    words: /rugi|\blions?\b|tigre/,
+    duration: 4,
+    prompts: ['A lion roaring loudly, realistic, savanna', 'A big cat growling and roaring, realistic, close-up']
+  },
+  coq: {
+    words: /cocorico|\bcoqs?\b/,
+    duration: 3,
+    prompts: ['A rooster crowing at dawn, realistic, farm ambience', 'A rooster crowing loudly, realistic, close-up']
+  },
+  vache: {
+    words: /meugl|beugl|\bvaches?\b/,
+    duration: 3,
+    prompts: ['A cow mooing, realistic, farm field', 'A cow mooing loudly, realistic, close-up']
+  },
+  cheval: {
+    words: /henni|\bchevaux?\b|\bcheval\b/,
+    duration: 3,
+    prompts: ['A horse neighing, realistic, stable', 'A horse whinnying loudly, realistic, outdoors']
+  },
+  mouton: {
+    words: /mouton|brebis|\bchevre/,
+    duration: 3,
+    prompts: ['A sheep bleating, realistic, meadow', 'A goat bleating, realistic, farm']
+  },
+  canard: {
+    words: /canard|coin coin/,
+    duration: 3,
+    prompts: ['A duck quacking, realistic, pond', 'Several ducks quacking, realistic, lake shore']
+  },
+  cochon: {
+    words: /grogn|cochon|\bporcs?\b/,
+    duration: 3,
+    prompts: ['A pig grunting and squealing, realistic, farm', 'A pig oinking, realistic, close-up']
+  },
+  oiseau: {
+    words: /gazouill|oiseau|piaf/,
+    duration: 4,
+    prompts: ['Birds singing in a forest at morning, realistic, cheerful', 'A small bird chirping, realistic, close-up']
+  },
+  grenouille: {
+    words: /coasse|grenouille|crapaud/,
+    duration: 4,
+    prompts: ['A frog croaking near a pond at night, realistic', 'Several frogs croaking in a swamp, realistic']
+  },
+  elephant: {
+    words: /barri|elephant/,
+    duration: 4,
+    prompts: ['An elephant trumpeting loudly, realistic, savanna', 'An elephant trumpeting, realistic, close-up']
+  },
+  applaudissements: {
+    words: /applaudi|bravo/,
+    duration: 4,
+    prompts: ['A crowd applauding enthusiastically, realistic, theater', 'Light applause from a small audience, realistic']
+  }
+};
+
+function detectSfxKind(text) {
+  const t = normalizeLoose(text);
+  if (!t) return null;
+  for (const [kind, def] of Object.entries(SFX_LIBRARY)) {
+    if (def.words.test(t)) return kind;
+  }
+  return null;
+}
+
+async function generateSoundEffect(prompt, duration = 3) {
+  const res = await axios.post(
+    'https://api.elevenlabs.io/v1/sound-generation',
+    { text: prompt, duration_seconds: duration, prompt_influence: 0.6, model_id: 'eleven_text_to_sound_v2' },
+    {
+      params: { output_format: 'mp3_44100_128' },
+      headers: { 'xi-api-key': ELEVEN_CONFIG.key, 'Content-Type': 'application/json', Accept: 'audio/mpeg' },
+      responseType: 'arraybuffer',
+      timeout: 60000
+    }
+  );
+  const audio = Buffer.from(res.data);
+  if (audio.length < 500) throw new Error('ElevenLabs : son vide.');
+  return audio;
+}
+
+// Renvoie un son du cache, ou en génère un nouveau tant que le nombre de variantes voulu n'est pas atteint
+async function getSoundEffect(kind) {
+  const def = SFX_LIBRARY[kind];
+  const maxVariants = Math.max(1, Math.min(def.prompts.length, envNumber(process.env.ELEVENLABS_SFX_VARIANTS, 2)));
+
+  let cached = [];
+  try {
+    const res = await executeDbWithRetry({ sql: 'SELECT variant, audio FROM sfx_cache WHERE kind = ?', args: [kind] });
+    cached = (res.rows || []).map(r => ({ variant: Number(r.variant), audio: Buffer.from(String(r.audio), 'base64') }));
+  } catch (error) {
+    logger.warn({ error: error?.message }, 'Bruitages : lecture du cache impossible.');
+  }
+
+  if (cached.length >= maxVariants) return cached[Math.floor(Math.random() * cached.length)].audio;
+
+  const used = new Set(cached.map(c => c.variant));
+  let variant = 0;
+  while (used.has(variant)) variant++;
+
+  const audio = await generateSoundEffect(def.prompts[variant % def.prompts.length], def.duration);
+  try {
+    await executeDbWithRetry({
+      sql: 'INSERT OR REPLACE INTO sfx_cache (kind, variant, audio, created_at) VALUES (?, ?, ?, ?)',
+      args: [kind, variant, audio.toString('base64'), Date.now()]
+    });
+  } catch (error) {
+    logger.warn({ error: error?.message }, 'Bruitages : enregistrement dans le cache impossible.');
+  }
+  return audio;
+}
+
+// Envoie un vrai bruitage si la demande en contient un (miaou, chien, loup...) ; sinon renvoie false
+async function trySendSoundEffect(jid, message, prompt) {
+  const kind = detectSfxKind(prompt);
+  if (!kind || !elevenLabsAvailable()) return false;
+
+  try {
+    await sock?.sendPresenceUpdate('recording', jid).catch(() => {});
+    const mp3 = await getSoundEffect(kind);
+    const note = await assembleVoiceNote([{ buffer: mp3, pauseMs: 0 }], { light: true });
+    if (!note) return false;
+    await sock.sendMessage(jid, { audio: note, mimetype: 'audio/ogg; codecs=opus', ptt: true }, message ? { quoted: message } : {});
+    return true;
+  } catch (error) {
+    handleElevenError(error);
+    return false;
+  }
+}
+
 async function sendVoiceReply(jid, text, quoted = null, options = {}) {
   try {
     await sock?.sendPresenceUpdate('recording', jid).catch(() => {});
@@ -7292,6 +7783,9 @@ function detectVoiceIntent(text) {
 }
 
 async function handleVoiceIntent(jid, message, sender, prompt, intent) {
+  // Miaulement, aboiement, hurlement... : vrai bruitage (ElevenLabs) quand il est disponible
+  if (intent === 'imitate' && (await trySendSoundEffect(jid, message, prompt))) return;
+
   const instructions = {
     sing:
       `On te demande : « ${prompt} ». Chante-lui pour de vrai, en personnage : 2 à 4 courtes lignes, une par ligne, sans guillemets, avec des ~ pour allonger les notes. ` +
@@ -10039,7 +10533,15 @@ async function processCommand(message) {
   if (!jid || jid === 'status@broadcast') return;
 
   const text = extractText(message);
-  if (!text) return;
+  if (!text) {
+    // Note vocale : transcription puis réponse en vocal (voir handleVoiceNote)
+    try {
+      await handleVoiceNote(jid, message);
+    } catch (error) {
+      logger.warn({ error: describeApiError(error) }, 'Note vocale non traitée.');
+    }
+    return;
+  }
 
   const sender = getMessageSender(message);
   if (!sender) return;
@@ -10777,16 +11279,27 @@ async function startBot() {
 
     socket.sendMessage = async (jid, content, options) => {
       await applyFirewallDelay(socket, jid, content);
+
+      // L'identifiant est choisi AVANT l'envoi : le bot reconnaît ainsi ses propres messages (vocaux compris)
+      let sendOptions = options;
+      try {
+        const messageId = options?.messageId || (typeof Baileys.generateMessageID === 'function' ? Baileys.generateMessageID() : '');
+        if (messageId) {
+          rememberBotSentId(messageId);
+          sendOptions = { ...(options || {}), messageId };
+        }
+      } catch {}
+
       if (content && typeof content === 'object') {
         const next = { ...content };
 
         if (typeof next.text === 'string') next.text = styleText(next.text);
         if (typeof next.caption === 'string') next.caption = styleText(next.caption);
 
-        return rawSend(jid, next, options);
+        return rawSend(jid, next, sendOptions);
       }
 
-      return rawSend(jid, content, options);
+      return rawSend(jid, content, sendOptions);
     };
 
     sock = socket;
