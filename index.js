@@ -8718,6 +8718,27 @@ function cleanQuizAlts(alts, question = '') {
     .slice(0, 8);
 }
 
+// Faute de frappe sur un mot attendu (« Happu » pour « Happy ») : jamais acceptée, même par le juge IA.
+// Les variantes réelles (Tohru/Tooru, Kyubi/Kyuubi...) sont déjà reconnues avant, par les équivalences de translittération.
+function isLikelyTypo(submitted, question) {
+  const subTokens = significantTokens(submitted);
+  if (!subTokens.length) return false;
+
+  const candTokens = [
+    ...new Set([question.answer, ...(question.alts || [])].filter(Boolean).flatMap(c => significantTokens(c)))
+  ];
+  if (!candTokens.length) return false;
+
+  for (const t of subTokens) {
+    if (candTokens.some(c => fuzzyEqual(t, c))) continue;
+    const nearMiss = candTokens.some(
+      c => c.length >= 4 && t.length >= 4 && levenshtein(t, c) <= (c.length >= 7 ? 2 : 1)
+    );
+    if (nearMiss) return true;
+  }
+  return false;
+}
+
 function isQuizAnswerCorrect(submitted, question) {
   const sub = normalizeLoose(submitted);
   if (!sub) return false;
@@ -8836,8 +8857,8 @@ ${extra.length ? `${extra.join('\n')}\n` : ''}Réponse du joueur : ${playerText}
 Règles :
 - Compare d'abord avec la réponse attendue : si le joueur donne une autre personne, un autre pays, un autre lieu ou une autre chose que celle attendue, REFUSE (ex. « Brésil » quand la réponse attendue est « Allemagne »), même si c'est lié à la question.
 - Ignore totalement les majuscules, accents, virgules, deux-points, tirets, apostrophes et la ponctuation.
-- Pour un titre d'animé/manga (affiche), ACCEPTE le titre principal sans le sous-titre (ex. « Mushoku Tensei » pour « Mushoku Tensei: Jobless Reincarnation », « Konosuba » pour « KonoSuba: God's Blessing on This Wonderful World! », « Re:Zero » pour « Re:Zero - Starting Life in Another World ») et tolère les petites fautes d'orthographe (1 ou 2 lettres).
-- ACCEPTE toute orthographe, transcription ou traduction qui EXISTE réellement pour cette réponse (VO, VF, VOSTFR, anglais, romaji, coréen romanisé...) : ex. « Tohru » et « Tooru », « Dokja » et « Dok-ja », « Najenda » et « Nadezhda Najenda », « Vide infini » / « Vide incommensurable » / « Infinite Void ». Vérifie qu'elle existe vraiment : si oui, ACCEPTE ; si c'est une simple faute, REFUSE.
+- Pour un titre d'animé/manga (affiche), ACCEPTE le titre principal sans le sous-titre (ex. « Mushoku Tensei » pour « Mushoku Tensei: Jobless Reincarnation », « Konosuba » pour « KonoSuba: God's Blessing on This Wonderful World! », « Re:Zero » pour « Re:Zero - Starting Life in Another World »).
+- ACCEPTE toute orthographe, transcription ou traduction qui EXISTE réellement pour cette réponse (VO, VF, VOSTFR, anglais, romaji, coréen romanisé...) : ex. « Tohru » et « Tooru », « Dokja » et « Dok-ja », « Najenda » et « Nadezhda Najenda », « Vide infini » / « Vide incommensurable » / « Infinite Void ». Vérifie qu'elle existe vraiment : si oui, ACCEPTE ; si c'est une faute de frappe ou d'orthographe (lettre en moins, en trop ou changée, ex. « Happu » ou « Happi » pour « Happy », « Luffi » pour « Luffy », « Sasuka » pour « Sasuke »), REFUSE : ces écritures n'existent pas.
 - Si la question contient déjà le mot générique (souffle, technique, forme, titan, épée...), le mot distinctif seul suffit (ex. « insecte » pour « Souffle de l'insecte », « originel » pour « Titan originel »).
 - Personnage d'une œuvre : accepte le prénom, le nom de famille ou le nom d'usage seul quand il désigne ce personnage de façon unique parmi les personnages connus de l'œuvre (ex. « Gojo », « Isagi », « Uzui », « Urahara »). REFUSE le nom de famille seul quand d'autres membres connus de la famille le portent (ex. « Uchiha » pour Sasuke, « Elric », « Zoldyck »).
 - Personne réelle : accepte le nom de famille, le nom complet ou le nom d'usage universel (« Napoléon » pour Napoléon Bonaparte ; « de Vinci » ou « da Vinci » pour Léonard de Vinci) ; REFUSE un prénom seul qui n'identifie pas la personne (ex. « Léonard »).
@@ -8954,223 +8975,278 @@ function shuffleInPlace(list) {
 
 const QUIZ_BANK_MULTIVERS = {
   facile: [
-    ['Naruto', "Quel est le nom du village caché dont Naruto est originaire ?", "Konoha", ["Konohagakure", "Village de la Feuille", "La Feuille"]],
-    ['One Piece', "Comment s'appelle le capitaine de l'équipage du Chapeau de paille ?", "Monkey D. Luffy", ["Luffy", "Monkey D Luffy"]],
-    ['Dragon Ball', "Comment s'appelle le héros saiyan élevé sur Terre, aux cheveux noirs en pics ?", "Son Goku", ["Goku", "Sangoku", "San Goku", "Kakarot"]],
-    ['Bleach', "Comment s'appelle le lycéen aux cheveux orange qui devient Shinigami remplaçant ?", "Ichigo Kurosaki", ["Ichigo", "Kurosaki Ichigo"]],
-    ["L'Attaque des Titans", "Comment s'appelle le héros qui jure d'exterminer tous les Titans après la chute de sa ville ?", "Eren Jäger", ["Eren", "Eren Yeager", "Eren Jaeger", "Eren Jager", "Eren Yaeger"]],
-    ['Death Note', "Comment s'appelle le lycéen brillant qui trouve le Death Note ?", "Light Yagami", ["Light", "Raito", "Yagami Light", "Raito Yagami"]],
-    ['Fullmetal Alchemist', "Comment s'appelle le frère aîné Elric, surnommé l'Alchimiste d'acier ?", "Edward Elric", ["Edward", "Ed", "Ed Elric"]],
-    ['My Hero Academia', "Comment s'appelle le héros numéro 1 qui transmet son Alter à Izuku ?", "All Might", ["Allmight", "Toshinori Yagi", "Toshinori"]],
-    ['Demon Slayer', "Comment s'appelle le jeune héros dont la famille est massacrée par un démon ?", "Tanjiro Kamado", ["Tanjiro", "Kamado Tanjiro"]],
-    ['Jujutsu Kaisen', "Comment s'appelle le lycéen qui avale un doigt de Sukuna ?", "Yuji Itadori", ["Yuji", "Itadori", "Itadori Yuji"]],
-    ['Hunter x Hunter', "Comment s'appelle le jeune héros qui part à la recherche de son père, Ging ?", "Gon Freecss", ["Gon", "Gon Freecs", "Gon Freeces"]],
-    ['Fairy Tail', "Comment s'appelle le mage aux cheveux roses qui crache du feu ?", "Natsu Dragneel", ["Natsu", "Natsu Dragnir", "Dragneel Natsu"]],
-    ['Sword Art Online', "Comment s'appelle le héros surnommé le Spadassin noir ?", "Kirito", ["Kazuto Kirigaya", "Kirigaya Kazuto", "Kazuto", "Kirigaya"]],
-    ['Tokyo Ghoul', "Comment s'appelle l'étudiant qui devient mi-humain mi-goule ?", "Ken Kaneki", ["Kaneki", "Kaneki Ken"]],
-    ['One Punch Man', "Comment s'appelle le héros chauve capable de vaincre n'importe qui en un seul coup de poing ?", "Saitama", []],
-    ['Pokémon', "Quel Pokémon électrique de couleur jaune accompagne Sacha ?", "Pikachu", []],
-    ['Chainsaw Man', "Comment s'appelle le chien-démon tronçonneuse qui fusionne avec Denji ?", "Pochita", []],
-    ['Spy x Family', "Quel est le nom de code de l'espion qui se fait passer pour un père de famille ?", "Twilight", ["Crépuscule", "Loid Forger", "Loid"]],
-    ['Haikyu!!', "Quel sport est pratiqué dans cet animé ?", "Volley-ball", ["Volley", "Volleyball", "Volley ball"]],
-    ['Black Clover', "Comment s'appelle le héros né sans aucune magie ?", "Asta", []],
-    ['Cowboy Bebop', "Comment s'appelle le chasseur de primes principal, ancien membre du Syndicat du Dragon rouge ?", "Spike Spiegel", ["Spike"]],
-    ['Neon Genesis Evangelion', "Comment s'appelle le jeune pilote de l'EVA-01 ?", "Shinji Ikari", ["Shinji", "Ikari Shinji"]],
-    ['Code Geass', "Comment s'appelle le prince exilé qui obtient le pouvoir du Geass ?", "Lelouch", ["Lelouch Lamperouge", "Lelouch vi Britannia", "Lamperouge"]],
-    ['Steins;Gate', "Comment s'appelle le « savant fou » autoproclamé du laboratoire ?", "Rintaro Okabe", ["Okabe", "Rintarou Okabe", "Okabe Rintaro", "Kyouma Hououin", "Hououin Kyouma", "Okarin"]],
-    ['Dr. Stone', "Comment s'appelle le génie scientifique qui veut reconstruire la civilisation ?", "Senku Ishigami", ["Senku", "Ishigami Senku"]],
-    ['Mob Psycho 100', "Comment s'appelle le jeune esper aux pouvoirs immenses ?", "Shigeo Kageyama", ["Mob", "Kageyama Shigeo", "Shigeo"]],
-    ['Re:Zero', "Comment s'appelle le héros qui revient dans le temps à chaque mort ?", "Subaru Natsuki", ["Subaru", "Natsuki Subaru"]],
-    ["JoJo's Bizarre Adventure", "Comment s'appelle la manifestation d'énergie spirituelle qui combat aux côtés du personnage ?", "Stand", ["Un Stand", "Les Stands", "Stands"]],
-    ['Berserk', "Comment s'appelle le héros, un guerrier à la grande épée et au bras mécanique ?", "Guts", ["Gatsu"]],
-    ['Vinland Saga', "Quel peuple de guerriers du Nord est au cœur de l'histoire ?", "Vikings", ["Les Vikings", "Viking"]],
-    ['Blue Lock', "Quel sport est au cœur de l'histoire ?", "Football", ["Foot", "Le football", "Soccer"]],
-    ['Détective Conan', "Quel est le vrai nom du détective lycéen devenu enfant ?", "Shinichi Kudo", ["Shinichi", "Kudo Shinichi", "Jimmy Kudo", "Jimmy"]],
-    ['Yu-Gi-Oh!', "Comment s'appelle le héros qui résout le Puzzle du Millenium ?", "Yugi Muto", ["Yugi", "Yugi Mutou", "Muto Yugi"]],
-    ['Sailor Moon', "Comment s'appelle le chat noir parlant qui guide Usagi ?", "Luna", []]
+    ["Naruto","Quel est le nom du village caché dont Naruto est originaire ?","Konoha",["Konohagakure","Village de la Feuille","La Feuille"]],
+    ["One Piece","Comment s'appelle le capitaine de l'équipage du Chapeau de paille ?","Monkey D. Luffy",["Luffy","Monkey D Luffy"]],
+    ["Dragon Ball","Comment s'appelle le héros saiyan élevé sur Terre, aux cheveux noirs en pics ?","Son Goku",["Goku","Sangoku","San Goku","Kakarot"]],
+    ["Bleach","Comment s'appelle le lycéen aux cheveux orange qui devient Shinigami remplaçant ?","Ichigo Kurosaki",["Ichigo","Kurosaki Ichigo"]],
+    ["L'Attaque des Titans","Comment s'appelle le héros qui jure d'exterminer tous les Titans après la chute de sa ville ?","Eren Jäger",["Eren","Eren Yeager","Eren Jaeger","Eren Jager","Eren Yaeger"]],
+    ["Death Note","Comment s'appelle le lycéen brillant qui trouve le Death Note ?","Light Yagami",["Light","Raito","Yagami Light","Raito Yagami"]],
+    ["Fullmetal Alchemist","Comment s'appelle le frère aîné Elric, surnommé l'Alchimiste d'acier ?","Edward Elric",["Edward","Ed","Ed Elric"]],
+    ["My Hero Academia","Comment s'appelle le héros numéro 1 qui transmet son Alter à Izuku ?","All Might",["Allmight","Toshinori Yagi","Toshinori"]],
+    ["Demon Slayer","Comment s'appelle le jeune héros dont la famille est massacrée par un démon ?","Tanjiro Kamado",["Tanjiro","Kamado Tanjiro"]],
+    ["Jujutsu Kaisen","Comment s'appelle le lycéen qui avale un doigt de Sukuna ?","Yuji Itadori",["Yuji","Itadori","Itadori Yuji"]],
+    ["Hunter x Hunter","Comment s'appelle le jeune héros qui part à la recherche de son père, Ging ?","Gon Freecss",["Gon","Gon Freecs","Gon Freeces"]],
+    ["Fairy Tail","Comment s'appelle le mage aux cheveux roses qui crache du feu ?","Natsu Dragneel",["Natsu","Natsu Dragnir","Dragneel Natsu"]],
+    ["Sword Art Online","Comment s'appelle le héros surnommé le Spadassin noir ?","Kirito",["Kazuto Kirigaya","Kirigaya Kazuto","Kazuto","Kirigaya"]],
+    ["Tokyo Ghoul","Comment s'appelle l'étudiant qui devient mi-humain mi-goule ?","Ken Kaneki",["Kaneki","Kaneki Ken"]],
+    ["One Punch Man","Comment s'appelle le héros chauve capable de vaincre n'importe qui en un seul coup de poing ?","Saitama",[]],
+    ["Pokémon","Quel Pokémon électrique de couleur jaune accompagne Sacha ?","Pikachu",[]],
+    ["Chainsaw Man","Comment s'appelle le chien-démon tronçonneuse qui fusionne avec Denji ?","Pochita",[]],
+    ["Spy x Family","Quel est le nom de code de l'espion qui se fait passer pour un père de famille ?","Twilight",["Crépuscule","Loid Forger","Loid"]],
+    ["Haikyu!!","Quel sport est pratiqué dans cet animé ?","Volley-ball",["Volley","Volleyball","Volley ball"]],
+    ["Black Clover","Comment s'appelle le héros né sans aucune magie ?","Asta",[]],
+    ["Cowboy Bebop","Comment s'appelle le chasseur de primes principal, ancien membre du Syndicat du Dragon rouge ?","Spike Spiegel",["Spike"]],
+    ["Neon Genesis Evangelion","Comment s'appelle le jeune pilote de l'EVA-01 ?","Shinji Ikari",["Shinji","Ikari Shinji"]],
+    ["Code Geass","Comment s'appelle le prince exilé qui obtient le pouvoir du Geass ?","Lelouch",["Lelouch Lamperouge","Lelouch vi Britannia","Lamperouge"]],
+    ["Steins;Gate","Comment s'appelle le « savant fou » autoproclamé du laboratoire ?","Rintaro Okabe",["Okabe","Rintarou Okabe","Okabe Rintaro","Kyouma Hououin","Hououin Kyouma","Okarin"]],
+    ["Dr. Stone","Comment s'appelle le génie scientifique qui veut reconstruire la civilisation ?","Senku Ishigami",["Senku","Ishigami Senku"]],
+    ["Mob Psycho 100","Comment s'appelle le jeune esper aux pouvoirs immenses ?","Shigeo Kageyama",["Mob","Kageyama Shigeo","Shigeo"]],
+    ["Re:Zero","Comment s'appelle le héros qui revient dans le temps à chaque mort ?","Subaru Natsuki",["Subaru","Natsuki Subaru"]],
+    ["JoJo's Bizarre Adventure","Comment s'appelle la manifestation d'énergie spirituelle qui combat aux côtés du personnage ?","Stand",["Un Stand","Les Stands","Stands"]],
+    ["Berserk","Comment s'appelle le héros, un guerrier à la grande épée et au bras mécanique ?","Guts",["Gatsu"]],
+    ["Vinland Saga","Quel peuple de guerriers du Nord est au cœur de l'histoire ?","Vikings",["Les Vikings","Viking"]],
+    ["Blue Lock","Quel sport est au cœur de l'histoire ?","Football",["Foot","Le football","Soccer"]],
+    ["Détective Conan","Quel est le vrai nom du détective lycéen devenu enfant ?","Shinichi Kudo",["Shinichi","Kudo Shinichi","Jimmy Kudo","Jimmy"]],
+    ["Yu-Gi-Oh!","Comment s'appelle le héros qui résout le Puzzle du Millenium ?","Yugi Muto",["Yugi","Yugi Mutou","Muto Yugi"]],
+    ["Sailor Moon","Comment s'appelle le chat noir parlant qui guide Usagi ?","Luna",[]]
   ],
   moyen: [
-    ['Naruto', "Quel clan possède le Sharingan ?", "Uchiwa", ["Uchiha", "Les Uchiwa", "Clan Uchiwa", "Clan Uchiha"]],
-    ['One Piece', "Quel fruit du démon Luffy a-t-il mangé ?", "Gomu Gomu no Mi", ["Gum Gum", "Gomu Gomu", "Fruit du caoutchouc", "Fruit Gum-Gum", "Gum-Gum", "Fruit du Gum-Gum"]],
-    ['Dragon Ball', "Comment s'appelle la planète natale des Saiyans, détruite par Freezer ?", "Végéta", ["Vegeta", "Planète Végéta", "Planète Vegeta"]],
-    ['Bleach', "Comment s'appelle le zanpakutō d'Ichigo au début de l'histoire ?", "Zangetsu", []],
-    ["L'Attaque des Titans", "Comment s'appelle le mur le plus extérieur, celui qui protège l'humanité en premier ?", "Maria", ["Mur Maria", "Wall Maria"]],
-    ['Death Note', "Comment s'appelle le Shinigami qui laisse tomber son Death Note dans le monde humain ?", "Ryuk", ["Ryuku", "Ryuuku", "Ryûku"]],
-    ['Fullmetal Alchemist', "Quel objet légendaire les frères Elric recherchent-ils pour retrouver leur corps ?", "Pierre philosophale", ["La pierre philosophale", "Philosopher's Stone"]],
-    ['My Hero Academia', "Quel est l'Alter de Katsuki Bakugo ?", "Explosion", ["L'explosion"]],
-    ['Demon Slayer', "Comment s'appelle la petite sœur de Tanjiro, transformée en démon ?", "Nezuko", ["Nezuko Kamado"]],
-    ['Jujutsu Kaisen', "Comment s'appelle le professeur au bandeau, considéré comme le plus puissant sorcier ?", "Satoru Gojo", ["Gojo", "Satoru", "Gojo Satoru"]],
-    ['Hunter x Hunter', "Comment s'appelle le meilleur ami de Gon, issu d'une famille d'assassins ?", "Killua Zoldyck", ["Killua", "Kirua", "Kirua Zoldik", "Killua Zoldick", "Killua Zaoldyeck"]],
-    ['Fairy Tail', "Comment s'appelle le chat bleu ailé, compagnon de Natsu ?", "Happy", []],
-    ['Sword Art Online', "Comment s'appelle la partenaire de Kirito, surnommée l'Éclair ?", "Asuna", ["Asuna Yuuki", "Asuna Yuki", "Yuuki Asuna"]],
-    ['Tokyo Ghoul', "Comment s'appelle le café où travaille Kaneki ?", "Anteiku", ["Café Anteiku", "Antei Ku"]],
-    ['One Punch Man', "Comment s'appelle le cyborg disciple de Saitama ?", "Genos", ["Genosu"]],
-    ['Pokémon', "Comment s'appelle la ville natale de Sacha ?", "Bourg Palette", ["Bourg-Palette", "Pallet Town", "Pallet"]],
-    ['Chainsaw Man', "Comment s'appelle le démon du sang qui devient la partenaire de Denji ?", "Power", ["Pawa"]],
-    ['Spy x Family', "Quel est le véritable métier secret de Yor Forger ?", "Assassin", ["Assassine", "Tueuse à gages", "Tueuse"]],
-    ['Haikyu!!', "Comment s'appelle le lycée de Hinata et Kageyama ?", "Karasuno", ["Lycée Karasuno"]],
-    ['Black Clover', "Comment s'appelle l'ordre de chevaliers magiques dont Asta fait partie ?", "Les Taureaux noirs", ["Taureaux noirs", "Black Bull", "Black Bulls", "Taureau noir", "Les Black Bulls"]],
-    ['Cowboy Bebop', "Comment s'appelle la chasseuse de primes séductrice, couverte de dettes ?", "Faye Valentine", ["Faye"]],
-    ['Neon Genesis Evangelion', "Comment s'appelle l'organisation dirigée par Gendo Ikari ?", "NERV", ["Nerv"]],
-    ['Code Geass', "Comment s'appelle l'empire que Lelouch veut détruire ?", "Britannia", ["Empire de Britannia", "Sainte Britannia", "L'empire de Britannia", "Empire Britannien"]],
-    ['Steins;Gate', "Dans quel quartier de Tokyo se déroule l'histoire ?", "Akihabara", ["Akiba"]],
-    ['Dr. Stone', "Comment s'appelle le meilleur ami costaud de Senku ?", "Taiju Oki", ["Taiju", "Taiju Ooki", "Oki Taiju"]],
-    ['Mob Psycho 100', "Comment s'appelle le « maître » charlatan de Mob ?", "Reigen Arataka", ["Reigen", "Arataka Reigen", "Arataka"]],
-    ['Re:Zero', "Comment s'appelle la demi-elfe aux cheveux argentés que Subaru veut protéger ?", "Emilia", ["Émilia"]],
-    ["JoJo's Bizarre Adventure", "Comment s'appelle le Stand de Jotaro Kujo ?", "Star Platinum", ["Star Platinium"]],
-    ['Berserk', "Comment s'appelle le chef de la Troupe du Faucon ?", "Griffith", ["Griffis"]],
-    ['Vinland Saga', "Comment s'appelle le jeune héros guerrier, en quête de vengeance ?", "Thorfinn", ["Thorfin"]],
-    ['Blue Lock', "Comment s'appelle le héros attaquant qui débute dans le programme ?", "Yoichi Isagi", ["Isagi", "Isagi Yoichi", "Yoichi"]],
-    ['Détective Conan', "Comment s'appelle l'organisation criminelle qui a empoisonné Shinichi ?", "Organisation des hommes en noir", ["L'Organisation des hommes en noir", "Les hommes en noir", "Hommes en noir", "Organisation noire"]],
-    ['Yu-Gi-Oh!', "Comment s'appelle le monstre signature de Seto Kaiba ?", "Dragon blanc aux yeux bleus", ["Blue-Eyes White Dragon", "Dragon Blanc aux Yeux Bleus"]],
-    ['Sailor Moon', "Quelle guerrière représente l'eau et porte les cheveux bleus ?", "Sailor Mercury", ["Sailor Mercure", "Mercure", "Mercury", "Ami Mizuno"]]
+    ["Naruto","Quel clan possède le Sharingan ?","Uchiwa",["Uchiha","Les Uchiwa","Clan Uchiwa","Clan Uchiha"]],
+    ["One Piece","Quel fruit du démon Luffy a-t-il mangé ?","Gomu Gomu no Mi",["Gum Gum","Gomu Gomu","Fruit du caoutchouc","Fruit Gum-Gum","Gum-Gum","Fruit du Gum-Gum"]],
+    ["Dragon Ball","Comment s'appelle la planète natale des Saiyans, détruite par Freezer ?","Végéta",["Vegeta","Planète Végéta","Planète Vegeta"]],
+    ["Bleach","Comment s'appelle le zanpakutō d'Ichigo au début de l'histoire ?","Zangetsu",[]],
+    ["L'Attaque des Titans","Comment s'appelle le mur le plus extérieur, celui qui protège l'humanité en premier ?","Maria",["Mur Maria","Wall Maria"]],
+    ["Death Note","Comment s'appelle le Shinigami qui laisse tomber son Death Note dans le monde humain ?","Ryuk",["Ryuku","Ryuuku","Ryûku"]],
+    ["Fullmetal Alchemist","Quel objet légendaire les frères Elric recherchent-ils pour retrouver leur corps ?","Pierre philosophale",["La pierre philosophale","Philosopher's Stone"]],
+    ["My Hero Academia","Quel est l'Alter de Katsuki Bakugo ?","Explosion",["L'explosion"]],
+    ["Demon Slayer","Comment s'appelle la petite sœur de Tanjiro, transformée en démon ?","Nezuko",["Nezuko Kamado"]],
+    ["Jujutsu Kaisen","Comment s'appelle le professeur au bandeau, considéré comme le plus puissant sorcier ?","Satoru Gojo",["Gojo","Satoru","Gojo Satoru"]],
+    ["Hunter x Hunter","Comment s'appelle le meilleur ami de Gon, issu d'une famille d'assassins ?","Killua Zoldyck",["Killua","Kirua","Kirua Zoldik","Killua Zoldick","Killua Zaoldyeck"]],
+    ["Fairy Tail","Comment s'appelle le chat bleu ailé, compagnon de Natsu ?","Happy",[]],
+    ["Sword Art Online","Comment s'appelle la partenaire de Kirito, surnommée l'Éclair ?","Asuna",["Asuna Yuuki","Asuna Yuki","Yuuki Asuna"]],
+    ["Tokyo Ghoul","Comment s'appelle le café où travaille Kaneki ?","Anteiku",["Café Anteiku","Antei Ku"]],
+    ["One Punch Man","Comment s'appelle le cyborg disciple de Saitama ?","Genos",["Genosu"]],
+    ["Pokémon","Comment s'appelle la ville natale de Sacha ?","Bourg Palette",["Bourg-Palette","Pallet Town","Pallet"]],
+    ["Chainsaw Man","Comment s'appelle le démon du sang qui devient la partenaire de Denji ?","Power",["Pawa"]],
+    ["Spy x Family","Quel est le véritable métier secret de Yor Forger ?","Assassin",["Assassine","Tueuse à gages","Tueuse"]],
+    ["Haikyu!!","Comment s'appelle le lycée de Hinata et Kageyama ?","Karasuno",["Lycée Karasuno"]],
+    ["Black Clover","Comment s'appelle l'ordre de chevaliers magiques dont Asta fait partie ?","Les Taureaux noirs",["Taureaux noirs","Black Bull","Black Bulls","Taureau noir","Les Black Bulls"]],
+    ["Cowboy Bebop","Comment s'appelle la chasseuse de primes séductrice, couverte de dettes ?","Faye Valentine",["Faye"]],
+    ["Neon Genesis Evangelion","Comment s'appelle l'organisation dirigée par Gendo Ikari ?","NERV",["Nerv"]],
+    ["Code Geass","Comment s'appelle l'empire que Lelouch veut détruire ?","Britannia",["Empire de Britannia","Sainte Britannia","L'empire de Britannia","Empire Britannien"]],
+    ["Steins;Gate","Dans quel quartier de Tokyo se déroule l'histoire ?","Akihabara",["Akiba"]],
+    ["Dr. Stone","Comment s'appelle le meilleur ami costaud de Senku ?","Taiju Oki",["Taiju","Taiju Ooki","Oki Taiju"]],
+    ["Mob Psycho 100","Comment s'appelle le « maître » charlatan de Mob ?","Reigen Arataka",["Reigen","Arataka Reigen","Arataka"]],
+    ["Re:Zero","Comment s'appelle la demi-elfe aux cheveux argentés que Subaru veut protéger ?","Emilia",["Émilia"]],
+    ["JoJo's Bizarre Adventure","Comment s'appelle le Stand de Jotaro Kujo ?","Star Platinum",["Star Platinium"]],
+    ["Berserk","Comment s'appelle le chef de la Troupe du Faucon ?","Griffith",["Griffis"]],
+    ["Vinland Saga","Comment s'appelle le jeune héros guerrier, en quête de vengeance ?","Thorfinn",["Thorfin"]],
+    ["Blue Lock","Comment s'appelle le héros attaquant qui débute dans le programme ?","Yoichi Isagi",["Isagi","Isagi Yoichi","Yoichi"]],
+    ["Détective Conan","Comment s'appelle l'organisation criminelle qui a empoisonné Shinichi ?","Organisation des hommes en noir",["L'Organisation des hommes en noir","Les hommes en noir","Hommes en noir","Organisation noire"]],
+    ["Yu-Gi-Oh!","Comment s'appelle le monstre signature de Seto Kaiba ?","Dragon blanc aux yeux bleus",["Blue-Eyes White Dragon","Dragon Blanc aux Yeux Bleus"]],
+    ["Sailor Moon","Quelle guerrière représente l'eau et porte les cheveux bleus ?","Sailor Mercury",["Sailor Mercure","Mercure","Mercury","Ami Mizuno"]],
+    ["One Piece","Comment s'appelle l'épée noire de Dracule Mihawk ?","Yoru",["Kokuto Yoru","Yoru Kokuto"]],
+    ["Dragon Ball","Comment s'appelle le dieu de la destruction de l'Univers 7 ?","Beerus",["Bills","Biruzu"]],
+    ["Bleach","Qui est le capitaine de la 10e division du Gotei 13 ?","Toshiro Hitsugaya",["Hitsugaya","Toshiro","Tôshirô Hitsugaya","Hitsugaya Toshiro"]],
+    ["L'Attaque des Titans","Quel Titan Reiner Braun possède-t-il ?","Titan Cuirassé",["Cuirassé","Titan Armure","Armored Titan","Le Cuirassé"]],
+    ["Fullmetal Alchemist","Quel homonculus représente l'envie ?","Envy",["Envie"]],
+    ["My Hero Academia","Comment s'appelle l'Alter qui permet de voler les Alters des autres ?","All For One",["All for One","Tout pour un"]],
+    ["Demon Slayer","Comment s'appelle le Pilier de la Flamme ?","Kyojuro Rengoku",["Rengoku","Kyojuro","Rengoku Kyojuro","Kyôjurô Rengoku"]],
+    ["Jujutsu Kaisen","Comment s'appelle l'extension de domaine de Satoru Gojo ?","Vide infini",["Vide incommensurable","Infinite Void","Mukaryo Kusho","Le vide infini"]],
+    ["Hunter x Hunter","Quel est le type de Nen de Gon ?","Renforcement",["Le Renforcement","Enhancer"]],
+    ["Sword Art Online","Combien d'étages compte le château flottant d'Aincrad ?","100",["Cent"]],
+    ["Tokyo Ghoul","Quelle organisation gouvernementale traque les goules ?","CCG",["Commission de Contre-Goules","Commission Contre Goules","Commission de contre goules"]],
+    ["One Punch Man","Comment s'appelle l'organisation qui classe les héros par rang ?","Association des héros",["L'Association des héros","Hero Association","Association des Héros"]],
+    ["Pokémon","Combien de Pokémon compte la première génération ?","151",["Cent cinquante et un"]],
+    ["Chainsaw Man","Quel démon est Makima ?","Démon du Contrôle",["Diable du Contrôle","Contrôle","Control Devil","Le Démon du Contrôle","Démon du contrôle"]],
+    ["Spy x Family","Comment s'appelle le chien d'Anya ?","Bond",["Bond Forger"]],
+    ["Haikyu!!","Comment s'appelle le capitaine de Karasuno au début de l'histoire ?","Daichi Sawamura",["Daichi","Sawamura","Sawamura Daichi"]],
+    ["Cowboy Bebop","Comment s'appelle le chien intelligent de l'équipage ?","Ein",[]],
+    ["Neon Genesis Evangelion","Comment s'appelle la pilote de l'EVA-02 ?","Asuka Langley Soryu",["Asuka","Asuka Langley","Soryu Asuka Langley","Asuka Langley Sohryu","Shikinami Asuka Langley"]],
+    ["Code Geass","Comment s'appelle le Knightmare Frame de Suzaku ?","Lancelot",["Le Lancelot"]],
+    ["Steins;Gate","Quelle organisation scientifique est l'ennemie d'Okabe et surveille le monde ?","SERN",["Sern"]],
+    ["Dr. Stone","Comment s'appelle le chef de l'Empire de la Force, rival de Senku ?","Tsukasa Shishio",["Tsukasa","Shishio Tsukasa","Shishio"]],
+    ["Mob Psycho 100","Comment s'appelle l'organisation d'espers qui veut conquérir le monde ?","Claw",["Griffe","Les Griffes","Griffes","Claw Organization"]],
+    ["Re:Zero","Comment s'appelle le pouvoir de Subaru qui le ramène dans le passé après sa mort ?","Retour par la mort",["Return by Death","Retour de la mort","Retour à la mort"]],
+    ["JoJo's Bizarre Adventure","Comment s'appelle le Stand de Dio Brando ?","The World",["Za Warudo","Le Monde"]],
+    ["Berserk","Comment s'appelle l'événement où Griffith sacrifie la Troupe du Faucon ?","L'Éclipse",["Éclipse","Eclipse","The Eclipse"]],
+    ["Blue Lock","Comment s'appelle l'entraîneur à l'origine du projet ?","Jinpachi Ego",["Ego","Ego Jinpachi"]],
+    ["Détective Conan","Quel est le vrai nom d'Ai Haibara ?","Shiho Miyano",["Shiho","Miyano Shiho","Sherry"]],
+    ["Yu-Gi-Oh!","Comment s'appelle le pharaon dont l'esprit habite le Puzzle du Millenium ?","Atem",["Yami Yugi","Atem Yami Yugi","Pharaon Atem"]],
+    ["Sailor Moon","Quel est le vrai nom de Tuxedo Mask ?","Mamoru Chiba",["Mamoru","Chiba Mamoru","Endymion","Darien Shields"]]
   ],
   eleve: [
-    ['Naruto', "Quelle technique de scellement Minato utilise-t-il, au prix de sa vie, contre Kurama ?", "Shiki Fujin", ["Shiki Fuin", "Sceau du dieu de la mort", "Sceau du Faucheur", "Sceau de la mort", "Dead Demon Consuming Seal", "Reaper Death Seal"]],
-    ['One Piece', "Comment s'appelle l'épée noire de Dracule Mihawk ?", "Yoru", ["Kokuto Yoru", "Yoru Kokuto"]],
-    ['Dragon Ball', "Comment s'appelle le dieu de la destruction de l'Univers 7 ?", "Beerus", ["Bills", "Biruzu"]],
-    ['Bleach', "Qui est le capitaine de la 10e division du Gotei 13 ?", "Toshiro Hitsugaya", ["Hitsugaya", "Toshiro", "Tôshirô Hitsugaya", "Hitsugaya Toshiro"]],
-    ["L'Attaque des Titans", "Quel Titan Reiner Braun possède-t-il ?", "Titan Cuirassé", ["Cuirassé", "Titan Armure", "Armored Titan", "Le Cuirassé"]],
-    ['Death Note', "Comment s'appelle l'orphelinat où ont grandi Near et Mello ?", "Wammy's House", ["Wammy House", "Wammys House", "Maison de Wammy", "Wammy's"]],
-    ['Fullmetal Alchemist', "Quel homonculus représente l'envie ?", "Envy", ["Envie"]],
-    ['My Hero Academia', "Comment s'appelle l'Alter qui permet de voler les Alters des autres ?", "All For One", ["All for One", "Tout pour un"]],
-    ['Demon Slayer', "Comment s'appelle le Pilier de la Flamme ?", "Kyojuro Rengoku", ["Rengoku", "Kyojuro", "Rengoku Kyojuro", "Kyôjurô Rengoku"]],
-    ['Jujutsu Kaisen', "Comment s'appelle l'extension de domaine de Satoru Gojo ?", "Vide infini", ["Vide incommensurable", "Infinite Void", "Mukaryo Kusho", "Le vide infini"]],
-    ['Hunter x Hunter', "Quel est le type de Nen de Gon ?", "Renforcement", ["Le Renforcement", "Enhancer"]],
-    ['Fairy Tail', "Comment s'appelle le premier maître de la guilde ?", "Mavis Vermillion", ["Mavis", "Mavis Vermilion"]],
-    ['Sword Art Online', "Combien d'étages compte le château flottant d'Aincrad ?", "100", ["Cent"]],
-    ['Tokyo Ghoul', "Quelle organisation gouvernementale traque les goules ?", "CCG", ["Commission de Contre-Goules", "Commission Contre Goules", "Commission de contre goules"]],
-    ['One Punch Man', "Comment s'appelle l'organisation qui classe les héros par rang ?", "Association des héros", ["L'Association des héros", "Hero Association", "Association des Héros"]],
-    ['Pokémon', "Combien de Pokémon compte la première génération ?", "151", ["Cent cinquante et un"]],
-    ['Chainsaw Man', "Quel démon est Makima ?", "Démon du Contrôle", ["Diable du Contrôle", "Contrôle", "Control Devil", "Le Démon du Contrôle", "Démon du contrôle"]],
-    ['Spy x Family', "Comment s'appelle le chien d'Anya ?", "Bond", ["Bond Forger"]],
-    ['Haikyu!!', "Comment s'appelle le capitaine de Karasuno au début de l'histoire ?", "Daichi Sawamura", ["Daichi", "Sawamura", "Sawamura Daichi"]],
-    ['Black Clover', "Quel est le nom du démon qui vit dans le grimoire d'Asta ?", "Liebe", []],
-    ['Cowboy Bebop', "Comment s'appelle le chien intelligent de l'équipage ?", "Ein", []],
-    ['Neon Genesis Evangelion', "Comment s'appelle la pilote de l'EVA-02 ?", "Asuka Langley Soryu", ["Asuka", "Asuka Langley", "Soryu Asuka Langley", "Asuka Langley Sohryu", "Shikinami Asuka Langley"]],
-    ['Code Geass', "Comment s'appelle le Knightmare Frame de Suzaku ?", "Lancelot", ["Le Lancelot"]],
-    ['Steins;Gate', "Quelle organisation scientifique est l'ennemie d'Okabe et surveille le monde ?", "SERN", ["Sern"]],
-    ['Dr. Stone', "Comment s'appelle le chef de l'Empire de la Force, rival de Senku ?", "Tsukasa Shishio", ["Tsukasa", "Shishio Tsukasa", "Shishio"]],
-    ['Mob Psycho 100', "Comment s'appelle l'organisation d'espers qui veut conquérir le monde ?", "Claw", ["Griffe", "Les Griffes", "Griffes", "Claw Organization"]],
-    ['Re:Zero', "Comment s'appelle le pouvoir de Subaru qui le ramène dans le passé après sa mort ?", "Retour par la mort", ["Return by Death", "Retour de la mort", "Retour à la mort"]],
-    ["JoJo's Bizarre Adventure", "Comment s'appelle le Stand de Dio Brando ?", "The World", ["Za Warudo", "Le Monde"]],
-    ['Berserk', "Comment s'appelle l'événement où Griffith sacrifie la Troupe du Faucon ?", "L'Éclipse", ["Éclipse", "Eclipse", "The Eclipse"]],
-    ['Vinland Saga', "Comment s'appelle le père de Thorfinn ?", "Thors", ["Thors Snorresson"]],
-    ['Blue Lock', "Comment s'appelle l'entraîneur à l'origine du projet ?", "Jinpachi Ego", ["Ego", "Ego Jinpachi"]],
-    ['Détective Conan', "Quel est le vrai nom d'Ai Haibara ?", "Shiho Miyano", ["Shiho", "Miyano Shiho", "Sherry"]],
-    ['Yu-Gi-Oh!', "Comment s'appelle le pharaon dont l'esprit habite le Puzzle du Millenium ?", "Atem", ["Yami Yugi", "Atem Yami Yugi", "Pharaon Atem"]],
-    ['Sailor Moon', "Quel est le vrai nom de Tuxedo Mask ?", "Mamoru Chiba", ["Mamoru", "Chiba Mamoru", "Endymion", "Darien Shields"]]
+    ["Naruto","Quelle technique de scellement Minato utilise-t-il, au prix de sa vie, contre Kurama ?","Shiki Fujin",["Shiki Fuin","Sceau du dieu de la mort","Sceau du Faucheur","Sceau de la mort","Dead Demon Consuming Seal","Reaper Death Seal"]],
+    ["Death Note","Comment s'appelle l'orphelinat où ont grandi Near et Mello ?","Wammy's House",["Wammy House","Wammys House","Maison de Wammy","Wammy's"]],
+    ["Fairy Tail","Comment s'appelle le premier maître de la guilde ?","Mavis Vermillion",["Mavis","Mavis Vermilion"]],
+    ["Black Clover","Quel est le nom du démon qui vit dans le grimoire d'Asta ?","Liebe",[]],
+    ["Vinland Saga","Comment s'appelle le père de Thorfinn ?","Thors",["Thors Snorresson"]],
+    ["One Piece","Comment s'appelle le navire de Gol D. Roger ?","Oro Jackson",["Le Oro Jackson"]],
+    ["Dragon Ball","Comment s'appelle le père de Broly ?","Paragus",["Paragas"]],
+    ["Bleach","Comment s'appelle le Bankai de Byakuya Kuchiki ?","Senbonzakura Kageyoshi",["Kageyoshi"]],
+    ["L'Attaque des Titans","Quel Titan possède Pieck ?","Titan Charrette",["Charrette","Cart Titan","Le Titan Charrette"]],
+    ["Fullmetal Alchemist","Comment s'appelle le village natal des frères Elric ?","Resembool",["Rizenbul"]],
+    ["My Hero Academia","Comment s'appelle le tout premier détenteur de One For All ?","Yoichi Isoya",["Isoya","Isoya Yoichi"]],
+    ["Demon Slayer","Comment s'appelle le tout premier utilisateur du Souffle du Soleil ?","Yoriichi Tsugikuni",["Yoriichi","Tsugikuni Yoriichi"]],
+    ["Jujutsu Kaisen","Quelle est la technique innée de Megumi Fushiguro ?","Technique des Dix Ombres",["Dix Ombres","Les Dix Ombres","Ten Shadows"]],
+    ["Hunter x Hunter","Comment s'appelle le roi des Fourmis Chimères ?","Meruem",["Meruemu"]],
+    ["Sword Art Online","Comment s'appelle le boss du 75e étage d'Aincrad ?","The Skull Reaper",["Skull Reaper","Le Skull Reaper"]],
+    ["Tokyo Ghoul","Quel enquêteur du CCG est surnommé le « Dieu de la mort » ?","Kishou Arima",["Arima","Arima Kishou","Kisho Arima","Kishô Arima"]],
+    ["Pokémon","Comment s'appelle le professeur Pokémon de la région de Johto ?","Professeur Orme",["Orme","Prof Orme","Professeur Elm","Elm"]],
+    ["Spy x Family","Comment s'appelle le pays rival de Westalis ?","Ostania",[]],
+    ["Haikyu!!","Quel numéro de maillot porte Hinata chez les Karasuno ?","10",["Dix","Numéro 10"]],
+    ["Cowboy Bebop","Comment s'appelle la femme que Spike aimait ?","Julia",[]],
+    ["Neon Genesis Evangelion","Comment s'appelle le premier Ange qui attaque Tokyo-3 dans la série ?","Sachiel",[]],
+    ["Code Geass","Comment s'appelle le Knightmare Frame de Kallen ?","Guren",["Guren Mk-II","Guren Mark II","Guren Mk2","Guren Nishiki"]],
+    ["Steins;Gate","Quel vieil ordinateur Okabe cherche-t-il désespérément ?","IBN 5100",["IBN5100","IBM 5100"]],
+    ["Mob Psycho 100","Comment s'appelle le chef de l'organisation Claw ?","Toichiro Suzuki",["Suzuki","Toichirô Suzuki","Suzuki Toichiro"]],
+    ["Re:Zero","Quelle sorcière est la Sorcière de l'Avarice ?","Échidna",["Echidna"]],
+    ["JoJo's Bizarre Adventure","Comment s'appelle le Stand de Jolyne Cujoh ?","Stone Free",[]],
+    ["Berserk","Comment s'appelle l'immense épée de Guts ?","Dragonslayer",["Dragon Slayer","Tueur de dragons","Le Tueur de dragons"]],
+    ["Blue Lock","Dans quelle équipe Isagi est-il placé lors de la première sélection ?","Équipe Z",["Team Z","Equipe Z","L'équipe Z"]],
+    ["Détective Conan","Quel est le nom de code de Shiho Miyano dans l'Organisation ?","Sherry",[]],
+    ["Yu-Gi-Oh!","Comment s'appelle le créateur du jeu Duel de Monstres ?","Maximillion Pegasus",["Pegasus","Maximilian Pegasus","Maximillion J. Pegasus"]],
+    ["Sailor Moon","Quelle guerrière garde la porte du temps ?","Sailor Pluton",["Sailor Pluto","Pluton","Pluto","Setsuna Meioh","Setsuna"]]
   ]
 };
 
 const QUIZ_BANK_CG = {
   facile: [
-    ["Quelle est la capitale de l'Italie ?", "Rome", []],
-    ["Quelle planète est la plus proche du Soleil ?", "Mercure", []],
-    ["Combien de jours compte une année non bissextile ?", "365", []],
-    ["Quel est le plus grand océan du monde ?", "Océan Pacifique", ["Pacifique", "Le Pacifique"]],
-    ["Quel animal est surnommé le « roi des animaux » ?", "Le lion", ["Lion"]],
-    ["Dans quel pays se trouve la tour Eiffel ?", "France", ["La France"]],
-    ["Quel gaz les humains respirent-ils pour vivre ?", "Oxygène", ["L'oxygène", "O2"]],
-    ["Combien de côtés a un hexagone ?", "6", ["Six"]],
-    ["Quelle est la langue la plus parlée au Brésil ?", "Portugais", ["Le portugais"]],
-    ["Quelle est la formule chimique de l'eau ?", "H2O", []],
-    ["Quel est le plus grand mammifère du monde ?", "Baleine bleue", ["La baleine bleue"]],
-    ["Quel pays a pour capitale Tokyo ?", "Japon", ["Le Japon"]],
-    ["Quelle est la capitale de l'Espagne ?", "Madrid", []],
-    ["Combien y a-t-il de jours dans une semaine ?", "7", ["Sept"]],
-    ["Quelle couleur obtient-on en mélangeant du bleu et du jaune ?", "Vert", ["Le vert", "Du vert"]],
-    ["Comment s'appelle notre galaxie ?", "La Voie lactée", ["Voie lactée", "Voie lactee", "Milky Way"]],
-    ["Combien de pattes a une araignée ?", "8", ["Huit"]],
-    ["Quel fruit jaune et courbé est adoré des singes ?", "Banane", ["La banane"]],
-    ["Quelle est la capitale de l'Allemagne ?", "Berlin", []],
-    ["Quel est le plus grand continent du monde ?", "Asie", ["L'Asie"]],
-    ["Combien y a-t-il de mois dans une année ?", "12", ["Douze"]],
-    ["Quel instrument de musique a 88 touches ?", "Piano", ["Le piano"]],
-    ["Quelle est la capitale des États-Unis ?", "Washington", ["Washington D.C.", "Washington DC"]],
-    ["Comment s'appelle le satellite naturel de la Terre ?", "La Lune", ["Lune"]],
-    ["Quel est l'animal terrestre le plus rapide ?", "Guépard", ["Le guépard", "Guepard"]],
-    ["Combien de joueurs composent une équipe de football sur le terrain ?", "11", ["Onze"]],
-    ["Comment s'appelle le liquide rouge qui circule dans notre corps ?", "Le sang", ["Sang"]],
-    ["Dans quel pays se trouvent les pyramides de Gizeh ?", "Égypte", ["Egypte", "L'Égypte"]],
-    ["Quelle est la capitale du Royaume-Uni ?", "Londres", []],
-    ["Quel est le plus grand désert chaud du monde ?", "Sahara", ["Le Sahara"]],
-    ["Quelle planète est surnommée la planète rouge ?", "Mars", []],
-    ["Quelle saison suit l'été ?", "Automne", ["L'automne"]],
-    ["Quel animal de la savane a un très long cou ?", "Girafe", ["La girafe"]],
-    ["Quel pays a la forme d'une botte ?", "Italie", ["L'Italie"]]
+    ["Quelle est la capitale de l'Italie ?","Rome",[]],
+    ["Quelle planète est la plus proche du Soleil ?","Mercure",[]],
+    ["Combien de jours compte une année non bissextile ?","365",[]],
+    ["Quel est le plus grand océan du monde ?","Océan Pacifique",["Pacifique","Le Pacifique"]],
+    ["Quel animal est surnommé le « roi des animaux » ?","Le lion",["Lion"]],
+    ["Dans quel pays se trouve la tour Eiffel ?","France",["La France"]],
+    ["Quel gaz les humains respirent-ils pour vivre ?","Oxygène",["L'oxygène","O2"]],
+    ["Combien de côtés a un hexagone ?","6",["Six"]],
+    ["Quelle est la langue la plus parlée au Brésil ?","Portugais",["Le portugais"]],
+    ["Quelle est la formule chimique de l'eau ?","H2O",[]],
+    ["Quel est le plus grand mammifère du monde ?","Baleine bleue",["La baleine bleue"]],
+    ["Quel pays a pour capitale Tokyo ?","Japon",["Le Japon"]],
+    ["Quelle est la capitale de l'Espagne ?","Madrid",[]],
+    ["Combien y a-t-il de jours dans une semaine ?","7",["Sept"]],
+    ["Quelle couleur obtient-on en mélangeant du bleu et du jaune ?","Vert",["Le vert","Du vert"]],
+    ["Comment s'appelle notre galaxie ?","La Voie lactée",["Voie lactée","Voie lactee","Milky Way"]],
+    ["Combien de pattes a une araignée ?","8",["Huit"]],
+    ["Quel fruit jaune et courbé est adoré des singes ?","Banane",["La banane"]],
+    ["Quelle est la capitale de l'Allemagne ?","Berlin",[]],
+    ["Quel est le plus grand continent du monde ?","Asie",["L'Asie"]],
+    ["Combien y a-t-il de mois dans une année ?","12",["Douze"]],
+    ["Quel instrument de musique a 88 touches ?","Piano",["Le piano"]],
+    ["Quelle est la capitale des États-Unis ?","Washington",["Washington D.C.","Washington DC"]],
+    ["Comment s'appelle le satellite naturel de la Terre ?","La Lune",["Lune"]],
+    ["Quel est l'animal terrestre le plus rapide ?","Guépard",["Le guépard","Guepard"]],
+    ["Combien de joueurs composent une équipe de football sur le terrain ?","11",["Onze"]],
+    ["Comment s'appelle le liquide rouge qui circule dans notre corps ?","Le sang",["Sang"]],
+    ["Dans quel pays se trouvent les pyramides de Gizeh ?","Égypte",["Egypte","L'Égypte"]],
+    ["Quelle est la capitale du Royaume-Uni ?","Londres",[]],
+    ["Quel est le plus grand désert chaud du monde ?","Sahara",["Le Sahara"]],
+    ["Quelle planète est surnommée la planète rouge ?","Mars",[]],
+    ["Quelle saison suit l'été ?","Automne",["L'automne"]],
+    ["Quel animal de la savane a un très long cou ?","Girafe",["La girafe"]],
+    ["Quel pays a la forme d'une botte ?","Italie",["L'Italie"]]
   ],
   moyen: [
-    ["Quelle est la capitale de l'Australie ?", "Canberra", []],
-    ["En quelle année le mur de Berlin est-il tombé ?", "1989", []],
-    ["Quel est le symbole chimique de l'or ?", "Au", []],
-    ["Qui a peint La Joconde ?", "Léonard de Vinci", ["Vinci", "De Vinci", "Leonardo da Vinci", "Da Vinci"]],
-    ["Quel est le plus petit pays du monde par sa superficie ?", "Vatican", ["Le Vatican", "Cité du Vatican", "État de la Cité du Vatican"]],
-    ["Quelle est la capitale du Canada ?", "Ottawa", []],
-    ["Quel fleuve traverse Paris ?", "La Seine", ["Seine"]],
-    ["Quel scientifique a découvert la pénicilline en 1928 ?", "Alexander Fleming", ["Fleming"]],
-    ["Combien d'os compte le squelette d'un adulte ?", "206", []],
-    ["Quel est le plus long fleuve d'Afrique ?", "Le Nil", ["Nil"]],
-    ["Quelle est la plus haute montagne d'Afrique ?", "Kilimandjaro", ["Kilimanjaro", "Mont Kilimandjaro"]],
-    ["En quelle année a débuté la Première Guerre mondiale ?", "1914", []],
-    ["Quelle est la capitale du Brésil ?", "Brasilia", ["Brasília"]],
-    ["Qui a écrit « Les Misérables » ?", "Victor Hugo", ["Hugo"]],
-    ["Quel est le plus grand pays du monde par sa superficie ?", "Russie", ["La Russie"]],
-    ["Dans quelle ville se trouve la statue de la Liberté ?", "New York", ["New York City", "NYC"]],
-    ["Qui a atteint l'Amérique en 1492 pour le compte de l'Espagne ?", "Christophe Colomb", ["Colomb"]],
-    ["Quel élément chimique a pour symbole Fe ?", "Fer", ["Le fer"]],
-    ["Quelle est la capitale de la Turquie ?", "Ankara", []],
-    ["Quel compositeur a écrit la Neuvième Symphonie avec l'Ode à la joie ?", "Ludwig van Beethoven", ["Beethoven"]],
-    ["Dans quelle ville se trouve le Colisée ?", "Rome", []],
-    ["Quel est le plus grand organe du corps humain ?", "La peau", ["Peau"]],
-    ["Quelle est la monnaie du Japon ?", "Yen", ["Le yen"]],
-    ["Combien de joueurs d'une équipe de basket sont sur le terrain ?", "5", ["Cinq"]],
-    ["Quel océan borde la côte ouest de l'Afrique ?", "Océan Atlantique", ["Atlantique", "L'Atlantique"]],
-    ["Qui a écrit « Roméo et Juliette » ?", "William Shakespeare", ["Shakespeare"]],
-    ["Quel est le plus petit nombre premier ?", "2", ["Deux"]],
-    ["En quelle année l'homme a-t-il marché sur la Lune pour la première fois ?", "1969", []],
-    ["Quelle est la capitale de l'Argentine ?", "Buenos Aires", []],
-    ["Quelle est la plus grande planète du système solaire ?", "Jupiter", []],
-    ["Quel physicien est célèbre pour sa théorie de la relativité ?", "Albert Einstein", ["Einstein"]],
-    ["Quel pays a pour capitale Nairobi ?", "Kenya", ["Le Kenya"]],
-    ["Qui a été le premier président des États-Unis ?", "George Washington", ["Washington"]],
-    ["Quelle est la capitale de la Suisse ?", "Berne", ["Bern"]]
+    ["Quelle est la capitale de l'Australie ?","Canberra",[]],
+    ["En quelle année le mur de Berlin est-il tombé ?","1989",[]],
+    ["Quel est le symbole chimique de l'or ?","Au",[]],
+    ["Qui a peint La Joconde ?","Léonard de Vinci",["Vinci","De Vinci","Leonardo da Vinci","Da Vinci"]],
+    ["Quel est le plus petit pays du monde par sa superficie ?","Vatican",["Le Vatican","Cité du Vatican","État de la Cité du Vatican"]],
+    ["Quelle est la capitale du Canada ?","Ottawa",[]],
+    ["Quel fleuve traverse Paris ?","La Seine",["Seine"]],
+    ["Quel scientifique a découvert la pénicilline en 1928 ?","Alexander Fleming",["Fleming"]],
+    ["Combien d'os compte le squelette d'un adulte ?","206",[]],
+    ["Quel est le plus long fleuve d'Afrique ?","Le Nil",["Nil"]],
+    ["Quelle est la plus haute montagne d'Afrique ?","Kilimandjaro",["Kilimanjaro","Mont Kilimandjaro"]],
+    ["En quelle année a débuté la Première Guerre mondiale ?","1914",[]],
+    ["Quelle est la capitale du Brésil ?","Brasilia",["Brasília"]],
+    ["Qui a écrit « Les Misérables » ?","Victor Hugo",["Hugo"]],
+    ["Quel est le plus grand pays du monde par sa superficie ?","Russie",["La Russie"]],
+    ["Dans quelle ville se trouve la statue de la Liberté ?","New York",["New York City","NYC"]],
+    ["Qui a atteint l'Amérique en 1492 pour le compte de l'Espagne ?","Christophe Colomb",["Colomb"]],
+    ["Quel élément chimique a pour symbole Fe ?","Fer",["Le fer"]],
+    ["Quelle est la capitale de la Turquie ?","Ankara",[]],
+    ["Quel compositeur a écrit la Neuvième Symphonie avec l'Ode à la joie ?","Ludwig van Beethoven",["Beethoven"]],
+    ["Dans quelle ville se trouve le Colisée ?","Rome",[]],
+    ["Quel est le plus grand organe du corps humain ?","La peau",["Peau"]],
+    ["Quelle est la monnaie du Japon ?","Yen",["Le yen"]],
+    ["Combien de joueurs d'une équipe de basket sont sur le terrain ?","5",["Cinq"]],
+    ["Quel océan borde la côte ouest de l'Afrique ?","Océan Atlantique",["Atlantique","L'Atlantique"]],
+    ["Qui a écrit « Roméo et Juliette » ?","William Shakespeare",["Shakespeare"]],
+    ["Quel est le plus petit nombre premier ?","2",["Deux"]],
+    ["En quelle année l'homme a-t-il marché sur la Lune pour la première fois ?","1969",[]],
+    ["Quelle est la capitale de l'Argentine ?","Buenos Aires",[]],
+    ["Quelle est la plus grande planète du système solaire ?","Jupiter",[]],
+    ["Quel physicien est célèbre pour sa théorie de la relativité ?","Albert Einstein",["Einstein"]],
+    ["Quel pays a pour capitale Nairobi ?","Kenya",["Le Kenya"]],
+    ["Qui a été le premier président des États-Unis ?","George Washington",["Washington"]],
+    ["Quelle est la capitale de la Suisse ?","Berne",["Bern"]],
+    ["Quel est l'élément chimique le plus abondant dans l'univers ?","Hydrogène",["L'hydrogène"]],
+    ["Quel empereur romain a fait de Byzance sa nouvelle capitale en 330 ?","Constantin",["Constantin Ier","Constantin le Grand"]],
+    ["Quel homme d'État prussien est le principal artisan de l'unification allemande de 1871 ?","Otto von Bismarck",["Bismarck"]],
+    ["Quel est le lac le plus profond du monde ?","Lac Baïkal",["Baïkal","Baikal"]],
+    ["Quelle est la capitale de la Mongolie ?","Oulan-Bator",["Ulaanbaatar","Ulan Bator"]],
+    ["Qui a écrit le recueil « Les Fleurs du mal » ?","Charles Baudelaire",["Baudelaire"]],
+    ["Quel détroit sépare l'Asie de l'Amérique du Nord ?","Détroit de Béring",["Béring","Bering","Détroit de Bering"]],
+    ["Qui a écrit « Le Capital », publié en 1867 ?","Karl Marx",["Marx"]],
+    ["Quelle est la formule chimique du sel de table ?","NaCl",["Chlorure de sodium"]],
+    ["Quel poète grec est l'auteur de « L'Odyssée » ?","Homère",["Homere"]],
+    ["Quel est le plus long fleuve d'Europe ?","La Volga",["Volga"]],
+    ["Quelle est la capitale du Pérou ?","Lima",[]],
+    ["Quel est le plus petit os du corps humain ?","Étrier",["L'étrier","Etrier"]],
+    ["Quel peintre a réalisé « Guernica » ?","Pablo Picasso",["Picasso"]],
+    ["En quelle année la Révolution française a-t-elle commencé ?","1789",[]],
+    ["Quelle est la plus grande île du monde ?","Groenland",["Le Groenland"]],
+    ["Quelle bataille de 1815 a marqué la défaite finale de Napoléon ?","Waterloo",["La bataille de Waterloo"]],
+    ["Quel est le symbole chimique du sodium ?","Na",[]],
+    ["Quel écrivain britannique a écrit « 1984 » ?","George Orwell",["Orwell"]],
+    ["Quelle est la capitale de la Nouvelle-Zélande ?","Wellington",[]],
+    ["Quel compositeur a écrit « Les Quatre Saisons » ?","Antonio Vivaldi",["Vivaldi"]],
+    ["Quelle est la capitale du Maroc ?","Rabat",[]],
+    ["Quel empire était dirigé par Gengis Khan ?","Empire mongol",["Mongol","L'empire mongol","Les Mongols"]],
+    ["Comment s'appelle le dieu grec de la mer ?","Poséidon",["Poseidon"]],
+    ["Quel métal est liquide à température ambiante ?","Mercure",["Le mercure"]],
+    ["Quel peintre a réalisé « La Nuit étoilée » ?","Vincent van Gogh",["Van Gogh"]],
+    ["Quelle est la capitale de la Colombie ?","Bogota",["Bogotá"]],
+    ["Quel naturaliste a formulé la théorie de l'évolution par sélection naturelle ?","Charles Darwin",["Darwin"]],
+    ["Quel philosophe grec a été le précepteur d'Alexandre le Grand ?","Aristote",[]]
   ],
   eleve: [
-    ["Quel traité de 1648 a mis fin à la guerre de Trente Ans ?", "Traité de Westphalie", ["Westphalie", "Paix de Westphalie", "Traités de Westphalie"]],
-    ["Quel mathématicien a démontré le dernier théorème de Fermat ?", "Andrew Wiles", ["Wiles"]],
-    ["Quel est l'élément chimique le plus abondant dans l'univers ?", "Hydrogène", ["L'hydrogène"]],
-    ["Quel empereur romain a fait de Byzance sa nouvelle capitale en 330 ?", "Constantin", ["Constantin Ier", "Constantin le Grand"]],
-    ["Quel homme d'État prussien est le principal artisan de l'unification allemande de 1871 ?", "Otto von Bismarck", ["Bismarck"]],
-    ["Quel est le lac le plus profond du monde ?", "Lac Baïkal", ["Baïkal", "Baikal"]],
-    ["Quelle est la capitale de la Mongolie ?", "Oulan-Bator", ["Ulaanbaatar", "Ulan Bator"]],
-    ["Quel physicien a découvert l'électron en 1897 ?", "Joseph John Thomson", ["J. J. Thomson", "Thomson"]],
-    ["Qui a écrit le recueil « Les Fleurs du mal » ?", "Charles Baudelaire", ["Baudelaire"]],
-    ["Quel détroit sépare l'Asie de l'Amérique du Nord ?", "Détroit de Béring", ["Béring", "Bering", "Détroit de Bering"]],
-    ["Qui a écrit « Le Capital », publié en 1867 ?", "Karl Marx", ["Marx"]],
-    ["Quelle est la formule chimique du sel de table ?", "NaCl", ["Chlorure de sodium"]],
-    ["Quel poète grec est l'auteur de « L'Odyssée » ?", "Homère", ["Homere"]],
-    ["Quel est le plus long fleuve d'Europe ?", "La Volga", ["Volga"]],
-    ["Quelle est la capitale du Pérou ?", "Lima", []],
-    ["Quel est le plus petit os du corps humain ?", "Étrier", ["L'étrier", "Etrier"]],
-    ["Quel peintre a réalisé « Guernica » ?", "Pablo Picasso", ["Picasso"]],
-    ["En quelle année la Révolution française a-t-elle commencé ?", "1789", []],
-    ["Quelle est la plus grande île du monde ?", "Groenland", ["Le Groenland"]],
-    ["Quelle bataille de 1815 a marqué la défaite finale de Napoléon ?", "Waterloo", ["La bataille de Waterloo"]],
-    ["Quel est le symbole chimique du sodium ?", "Na", []],
-    ["Quel écrivain britannique a écrit « 1984 » ?", "George Orwell", ["Orwell"]],
-    ["Quelle est la capitale de la Nouvelle-Zélande ?", "Wellington", []],
-    ["Quel physicien a découvert la radioactivité en 1896 ?", "Henri Becquerel", ["Becquerel"]],
-    ["Quel est le plus grand lac d'eau douce du monde par sa superficie ?", "Lac Supérieur", ["Superior", "Lac Superieur", "Lac Superior"]],
-    ["Quel compositeur a écrit « Les Quatre Saisons » ?", "Antonio Vivaldi", ["Vivaldi"]],
-    ["Quelle est la capitale du Maroc ?", "Rabat", []],
-    ["Quel empire était dirigé par Gengis Khan ?", "Empire mongol", ["Mongol", "L'empire mongol", "Les Mongols"]],
-    ["Comment s'appelle le dieu grec de la mer ?", "Poséidon", ["Poseidon"]],
-    ["Quel métal est liquide à température ambiante ?", "Mercure", ["Le mercure"]],
-    ["Quel peintre a réalisé « La Nuit étoilée » ?", "Vincent van Gogh", ["Van Gogh"]],
-    ["Quelle est la capitale de la Colombie ?", "Bogota", ["Bogotá"]],
-    ["Quel naturaliste a formulé la théorie de l'évolution par sélection naturelle ?", "Charles Darwin", ["Darwin"]],
-    ["Quel philosophe grec a été le précepteur d'Alexandre le Grand ?", "Aristote", []]
+    ["Quel traité de 1648 a mis fin à la guerre de Trente Ans ?","Traité de Westphalie",["Westphalie","Paix de Westphalie","Traités de Westphalie"]],
+    ["Quel mathématicien a démontré le dernier théorème de Fermat ?","Andrew Wiles",["Wiles"]],
+    ["Quel physicien a découvert l'électron en 1897 ?","Joseph John Thomson",["J. J. Thomson","Thomson"]],
+    ["Quel physicien a découvert la radioactivité en 1896 ?","Henri Becquerel",["Becquerel"]],
+    ["Quel est le plus grand lac d'eau douce du monde par sa superficie ?","Lac Supérieur",["Superior","Lac Superieur","Lac Superior"]],
+    ["Quel traité de 1494 a partagé le Nouveau Monde entre l'Espagne et le Portugal ?","Traité de Tordesillas",["Tordesillas","Le traité de Tordesillas"]],
+    ["Quel mathématicien suisse a résolu le problème des sept ponts de Königsberg ?","Leonhard Euler",["Euler","Léonard Euler"]],
+    ["Quel est le plus grand satellite naturel de Neptune ?","Triton",[]],
+    ["Quel élément chimique a pour symbole W ?","Tungstène",["Le tungstène","Wolfram"]],
+    ["Quel élément chimique a pour symbole Sn ?","Étain",["Etain","L'étain"]],
+    ["Quelle bataille de 1066 a vu Guillaume le Conquérant vaincre le roi Harold ?","Hastings",["Bataille d'Hastings","La bataille d'Hastings"]],
+    ["Quelle bataille navale de 1805 a vu Nelson détruire la flotte franco-espagnole ?","Trafalgar",["Bataille de Trafalgar","La bataille de Trafalgar"]],
+    ["Qui a écrit « Ainsi parlait Zarathoustra » ?","Friedrich Nietzsche",["Nietzsche"]],
+    ["Quel peintre a réalisé « La Persistance de la mémoire » ?","Salvador Dalí",["Dalí","Dali","Salvador Dali"]],
+    ["Quel compositeur russe a écrit « Le Sacre du printemps » ?","Igor Stravinsky",["Stravinsky","Stravinski","Igor Stravinski"]],
+    ["Quelle est la capitale du Bhoutan ?","Thimphou",["Thimphu"]],
+    ["Quel est le plus long fleuve d'Asie ?","Yangtsé",["Yang-tsé","Yangzi","Yangtze","Fleuve Bleu","Chang Jiang","Le Yangtsé"]],
+    ["Quel philosophe allemand a écrit « Critique de la raison pure » ?","Emmanuel Kant",["Kant"]],
+    ["Quel astronome allemand a énoncé les trois lois du mouvement des planètes ?","Johannes Kepler",["Kepler","Képler"]],
+    ["Quel chimiste russe a conçu le tableau périodique des éléments ?","Dmitri Mendeleïev",["Mendeleïev","Mendeleiev","Mendeleev","Dmitri Mendeleev"]],
+    ["Quelle est la formule chimique de l'acide sulfurique ?","H2SO4",[]],
+    ["Quelle a été la première femme dans l'espace ?","Valentina Terechkova",["Terechkova","Tereshkova","Valentina Tereshkova"]],
+    ["Quel traité de 1713 a mis fin à la guerre de Succession d'Espagne ?","Traité d'Utrecht",["Utrecht","Le traité d'Utrecht","Paix d'Utrecht"]],
+    ["Quel est le plus grand désert du monde, toutes catégories confondues ?","Antarctique",["L'Antarctique"]],
+    ["Quelle est la plus haute montagne d'Amérique du Sud ?","Aconcagua",["L'Aconcagua","Mont Aconcagua"]],
+    ["Quelle est la capitale de la Slovaquie ?","Bratislava",["Presbourg"]],
+    ["Quelle est la capitale de l'Ouzbékistan ?","Tachkent",["Tashkent"]],
+    ["Quel écrivain colombien a écrit « Cent ans de solitude » ?","Gabriel García Márquez",["García Márquez","Garcia Marquez","Gabriel Garcia Marquez","Márquez","Marquez"]],
+    ["Quel écrivain russe a écrit « Les Frères Karamazov » ?","Fiodor Dostoïevski",["Dostoïevski","Dostoievski","Dostoevsky","Fyodor Dostoevsky"]],
+    ["Quel fleuve traverse la ville de Bagdad ?","Le Tigre",["Tigre"]],
+    ["Quel est le plus petit pays d'Afrique par sa superficie ?","Seychelles",["Les Seychelles"]],
+    ["Quel est le plus long fleuve d'Afrique de l'Ouest ?","Le Niger",["Niger"]],
+    ["Quel peuple a fondé la ville de Carthage ?","Les Phéniciens",["Phéniciens","Phéniciens"]],
+    ["En quelle année a eu lieu la catastrophe nucléaire de Tchernobyl ?","1986",[]]
   ]
 };
 
@@ -9316,7 +9392,7 @@ function quizLevelInstruction(category, level) {
       return "FACILE : un fan qui a vu les premiers épisodes répond sans réfléchir (héros, lieu ou technique emblématique, début de l'histoire). Exemple de difficulté (ne le reprends pas) : « Comment s'appelle le village caché d'où vient Naruto ? »";
     }
     if (level === 'eleve') {
-      return "DIFFICILE : fan confirmé ; détails précis d'un arc, personnage secondaire important, cause ou conséquence d'un événement, règle du système de pouvoirs. Difficile mais toujours canonique, vérifiable et équitable. Exemple de difficulté (ne le reprends pas) : « Quel type de Nen maîtrise Gon ? »";
+      return "DIFFICILE (réservé aux fans assidus qui ont revu ou relu l'œuvre) : un détail précis que même un fan qui a tout vu ne retrouve pas facilement : nom d'un personnage secondaire, d'une arme, d'un navire, d'un lieu ou d'une technique précise, origine d'un pouvoir, premier utilisateur, événement d'un arc précis. INTERDIT : le héros, le méchant principal, la technique la plus célèbre, le lieu de départ, un nombre ou un nom que tout le monde connaît. Si un fan moyen peut répondre sans réfléchir, la question est TROP FACILE. Exemples de difficulté (ne les reprends pas) : « Comment s'appelle le navire de Gol D. Roger ? », « Comment s'appelle le tout premier détenteur de One For All ? »";
     }
     return "MOYEN : niveau fan régulier ; pas une question que quelqu'un ayant vu quelques épisodes saurait, mais rien d'impossible ; noms de techniques, personnages secondaires importants, déroulement d'arcs. Exemple de difficulté (ne le reprends pas) : « Quel souffle Tanjiro utilise-t-il au début de son entraînement ? »";
   }
@@ -9325,7 +9401,7 @@ function quizLevelInstruction(category, level) {
     return "FACILE : culture de base que presque tout le monde connaît (capitales très célèbres, planètes, animaux, couleurs, grands monuments). Exemple de difficulté (ne le reprends pas) : « Quelle planète est la plus proche du Soleil ? »";
   }
   if (level === 'eleve') {
-    return "DIFFICILE : pour passionnés de culture générale ; histoire précise, littérature, sciences, géographie moins connue, mais réponse unique et incontestable. Exemple de difficulté (ne le reprends pas) : « Quel traité de 1648 a mis fin à la guerre de Trente Ans ? »";
+    return "DIFFICILE (adulte cultivé ou étudiant) : histoire précise (traités, batailles, dates), sciences (éléments, lois, formules), littérature et arts d'auteurs étrangers, géographie moins connue (capitales de pays moyens, fleuves, sommets), mais réponse unique et incontestable. INTERDIT : capitales ou personnages très célèbres, dates scolaires de base, tout ce qu'un collégien sait. Exemples de difficulté (ne les reprends pas) : « Quel traité de 1494 a partagé le Nouveau Monde entre l'Espagne et le Portugal ? », « Quel élément chimique a pour symbole W ? »";
   }
   return "MOYEN : niveau lycée / curieux ; il faut avoir un peu appris ou lu pour répondre (capitales moins évidentes, dates majeures, auteurs, découvertes). Exemple de difficulté (ne le reprends pas) : « Quelle est la capitale de l'Australie ? »";
 }
@@ -9431,7 +9507,7 @@ async function verifyQuizQuestions(list, level = 'moyen', category = 'multivers'
       `Tu es relecteur EXIGEANT d'un quiz francophone ${multivers ? 'sur les animés, mangas et manhwas' : 'de culture générale'}. Pour chaque ligne, réponds :
 - "same" : true si la réponse proposée et la réponse indépendante désignent la même chose (écritures, VO/VF, forme courte acceptées) ;
 - "ok" : true SEULEMENT si la réponse proposée est exacte, si tout ce que la question affirme est vrai, si la question est claire, sensée, bien écrite en français, compréhensible seule, et n'admet qu'UNE seule bonne réponse (pas de double volet, pas de record contestable, pas de donnée qui change avec le temps) ;
-${multivers ? '- "univers_ok" : true si la question ET la réponse appartiennent bien à l\'univers indiqué entre crochets, sinon false ;\n' : ''}- "difficulte" : entier de 1 (connu de tous) à 5 (très pointu).
+${multivers ? '- "univers_ok" : true si la question ET la réponse appartiennent bien à l\'univers indiqué entre crochets, sinon false ;\n' : ''}- "difficulte" : entier de 1 à 5, noté SÉVÈREMENT (en cas de doute, mets la note la plus BASSE) : 1 = connu de tout le monde, même sans connaître l'œuvre ou le sujet ; 2 = connu de quelqu'un qui a vu quelques épisodes ou fait des études de base ; 3 = connu d'un fan régulier ou d'un lycéen sérieux ; 4 = connu seulement d'un fan assidu (qui a revu l'œuvre) ou d'un adulte très cultivé ; 5 = détail que très peu de gens connaissent.
 Au moindre doute, mets "ok" à false. Une question absurde, incohérente ou mal formulée est toujours rejetée.
 Niveau visé : ${quizLevelInstruction(category, level)}
 
@@ -9449,7 +9525,7 @@ Réponds en JSON : {"items":[{"n":1,"same":true,"ok":true,${multivers ? '"univer
   const byN = new Map();
   for (const item of verdict?.items || []) byN.set(Number(item?.n), item);
 
-  const band = { facile: [1, 2], moyen: [2, 4], eleve: [4, 5] }[level] || [1, 5];
+  const band = { facile: [1, 2], moyen: [3, 3], eleve: [4, 5] }[level] || [1, 5];
 
   return list.filter((q, i) => {
     const v = byN.get(i + 1);
@@ -9459,7 +9535,7 @@ Réponds en JSON : {"items":[{"n":1,"same":true,"ok":true,${multivers ? '"univer
     const ok = v.ok === true;
     const universeOk = !multivers || v.univers_ok === true;
     const d = Number(v.difficulte);
-    const levelOk = !Number.isFinite(d) || (d >= band[0] && d <= band[1]);
+    const levelOk = Number.isFinite(d) ? d >= band[0] && d <= band[1] : level !== 'eleve';
     return agrees && ok && universeOk && levelOk;
   });
 }
@@ -9596,7 +9672,7 @@ Réponds en JSON : {"questions":[{"question":"...","answer":"...","alts":["varia
 const QUIZ_RESERVE_TARGET = 150;
 const QUIZ_RESERVE_BATCH = 10;
 const QUIZ_RESERVE_DAILY_BATCHES = 40; // plafond par jour pour ménager les quotas des IA
-const QUIZ_RESERVE_VERSION = 'v3';
+const QUIZ_RESERVE_VERSION = 'v4';
 let quizReserveDay = '';
 let quizReserveDayCount = 0;
 const quizReserveDemand = new Set();
@@ -10356,7 +10432,8 @@ async function handleAutoQuizMessage(jid, message, text, sender) {
       (q.type === 'text' || q.type === 'image') &&
       trimmed.length >= 3 &&
       (session.judging || 0) < 4 &&
-      !isHedgedAnswer(trimmed, [q.answer, ...(q.alts || [])])
+      !isHedgedAnswer(trimmed, [q.answer, ...(q.alts || [])]) &&
+      (q.answerType === 'explication' || !isLikelyTypo(trimmed, q))
     ) {
       if (session.judgeCacheFor !== q) {
         session.judgeCacheFor = q;
