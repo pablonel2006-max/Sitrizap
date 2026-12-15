@@ -6433,6 +6433,38 @@ async function handleSourceCommand(jid, message, sender) {
 }
 
 
+// --- Xstock : stock de questions (jamais posées / total) pour chaque catégorie et niveau
+async function handleStockCommand(jid, message) {
+  const lines = ['📦 *Stock de questions* (jamais posées / total)', ''];
+
+  for (const category of ['multivers', 'cg']) {
+    const history = await loadQuizHistory(category);
+    const parts = [];
+
+    for (const [level, label] of [['facile', 'facile'], ['moyen', 'moyen'], ['eleve', 'difficile']]) {
+      const texts = bankQuestionTexts(category, level);
+      if (!quizAiDisabled()) {
+        for (const row of await quizReserveRows(category, level)) {
+          try {
+            texts.push(String(JSON.parse(String(row.payload)).question || ''));
+          } catch {}
+        }
+      }
+      const fresh = texts.filter(t => !history.keys.has(`q:${normalizeLoose(t)}`)).length;
+      parts.push(`${label} ${fresh}/${texts.length}`);
+    }
+    lines.push(`${category === 'multivers' ? '🌌 Multivers' : '🧠 Culture générale'} : ${parts.join(' • ')}`);
+  }
+
+  lines.push(
+    '',
+    quizAiDisabled()
+      ? '⚠️ Questions IA désactivées : seule la banque est utilisée.'
+      : `🤖 Génération IA active (objectif : ${QUIZ_FRESH_TARGET} questions neuves par niveau, ${QUIZ_RESERVE_DAILY_BATCHES} lots par jour au maximum).`
+  );
+  await sendReply(jid, lines.join('\n'), message);
+}
+
 // --- Xdiag : teste tous les services d'IA et de recherche et dit ce qui ne va pas
 async function handleDiagCommand(jid, message) {
   await sendReply(jid, '🩺 Diagnostic en cours...', message);
@@ -6534,7 +6566,19 @@ async function handleDiagCommand(jid, message) {
     edge = 'NON installé (voix Google de repli)';
   }
   lines.push(`🎙️ Voix : msedge-tts ${edge} • dernier vocal : ${lastVoiceEngine}`);
-  lines.push(`🧠 Questions IA : ${quizAiDisabled() ? 'désactivées' : 'actives'}`);
+  try {
+    const parts = [];
+    for (const category of ['multivers', 'cg']) {
+      const counts = [];
+      for (const level of ['facile', 'moyen', 'eleve']) counts.push((await quizReserveRows(category, level)).length);
+      parts.push(`${category} ${counts.join('/')}`);
+    }
+    lines.push(
+      `🧠 Questions IA : ${quizAiDisabled() ? 'désactivées (clé Gemini/Groq absente ou QUIZ_AI=0)' : 'actives'} • réserve facile/moyen/difficile : ${parts.join(' • ')}`
+    );
+  } catch {
+    lines.push(`🧠 Questions IA : ${quizAiDisabled() ? 'désactivées' : 'actives'}`);
+  }
 
   await sendReply(jid, lines.join('\n'), message);
 }
@@ -8848,7 +8892,7 @@ async function judgeQuizAnswer(question, playerText) {
         ? 'Quel est le titre de l\'animé (l\'univers) montré sur l\'affiche ?'
         : 'Quel est le nom du personnage montré sur l\'image ?');
 
-    const data = await groqJson(
+    const { data } = await quizLlmJson(
       `Tu es juge d'un quiz entre fans, attentif mais rigoureux. Lis bien la réponse du joueur.
 Question : ${questionText}
 Réponse attendue : ${question.answer}
@@ -8862,11 +8906,10 @@ Règles :
 - Si la question contient déjà le mot générique (souffle, technique, forme, titan, épée...), le mot distinctif seul suffit (ex. « insecte » pour « Souffle de l'insecte », « originel » pour « Titan originel »).
 - Personnage d'une œuvre : accepte le prénom, le nom de famille ou le nom d'usage seul quand il désigne ce personnage de façon unique parmi les personnages connus de l'œuvre (ex. « Gojo », « Isagi », « Uzui », « Urahara »). REFUSE le nom de famille seul quand d'autres membres connus de la famille le portent (ex. « Uchiha » pour Sasuke, « Elric », « Zoldyck »).
 - Personne réelle : accepte le nom de famille, le nom complet ou le nom d'usage universel (« Napoléon » pour Napoléon Bonaparte ; « de Vinci » ou « da Vinci » pour Léonard de Vinci) ; REFUSE un prénom seul qui n'identifie pas la personne (ex. « Léonard »).
-- Question d'explication : accepte si l'idée essentielle est présente, même avec d'autres mots ou de façon approximative.
+- Question d'explication (« pourquoi / comment ») : accepte si la ou les idées essentielles listées sont présentes, même avec d'autres mots ; REFUSE si l'idée essentielle manque, si la réponse est trop vague (« pour le pouvoir », « parce que c'est le méchant ») ou si elle contredit la réponse attendue.
 - REFUSE si c'est hors sujet, faux, trop vague ou si cela désigne autre chose. REFUSE aussi si le joueur nie, hésite entre plusieurs réponses (« X ou Y ») ou en propose plusieurs. En cas de doute, REFUSE.
 Réponds en JSON : {"correct": true} ou {"correct": false}`,
-      60,
-      0
+      { prefer: 'groq', maxTokens: 150, temperature: 0 }
     );
     return data?.correct === true;
   } catch (error) {
@@ -8898,14 +8941,15 @@ async function loadQuizHistory(category) {
   const cached = quizHistoryCache.get(category);
   if (cached) return cached;
 
-  const history = { keys: new Set(), recent: [] };
+  const history = { keys: new Set(), recent: [], times: new Map() };
   try {
     const res = await executeDbWithRetry({
-      sql: 'SELECT key, label FROM quiz_question_history WHERE category = ? ORDER BY created_at DESC LIMIT 800',
+      sql: 'SELECT key, label, created_at FROM quiz_question_history WHERE category = ? ORDER BY created_at DESC LIMIT 4000',
       args: [category]
     });
     for (const row of res.rows || []) {
       history.keys.add(String(row.key));
+      history.times.set(String(row.key), Number(row.created_at) || 0);
       if (row.label) history.recent.push(String(row.label));
     }
   } catch (error) {
@@ -8925,6 +8969,7 @@ async function markQuizQuestionAsked(category, question) {
   for (const entry of entries) {
     if (!entry?.key) continue;
     history.keys.add(entry.key);
+    history.times.set(entry.key, Date.now());
     if (entry.label) history.recent.unshift(entry.label);
 
     try {
@@ -8949,7 +8994,7 @@ async function pruneQuizHistory(category) {
       sql: `DELETE FROM quiz_question_history
             WHERE category = ?
               AND key NOT IN (
-                SELECT key FROM quiz_question_history WHERE category = ? ORDER BY created_at DESC LIMIT 800
+                SELECT key FROM quiz_question_history WHERE category = ? ORDER BY created_at DESC LIMIT 4000
               )`,
       args: [category, category]
     });
@@ -8968,8 +9013,10 @@ function shuffleInPlace(list) {
 
 // ------------------------------------------------------------
 // BANQUE DE QUESTIONS (Multivers et CG) : relues une par une, aucune attente
-// Format Multivers : [univers, question, réponse, [variantes acceptées]]
-// Format CG        : [question, réponse, [variantes acceptées]]
+// Format Multivers : [univers, question, réponse, [variantes acceptées], [idées essentielles]]
+// Format CG        : [question, réponse, [variantes acceptées], [idées essentielles]]
+// Si les « idées essentielles » sont remplies, c'est une question d'EXPLICATION (« pourquoi... ? ») :
+// la réponse du joueur est jugée sur le sens, pas sur l'orthographe.
 // Pour en ajouter : copie une ligne, change le texte, garde la virgule à la fin.
 // ------------------------------------------------------------
 
@@ -9073,9 +9120,7 @@ const QUIZ_BANK_MULTIVERS = {
     ["Blue Lock","Comment s'appelle l'entraîneur à l'origine du projet ?","Jinpachi Ego",["Ego","Ego Jinpachi"]],
     ["Détective Conan","Quel est le vrai nom d'Ai Haibara ?","Shiho Miyano",["Shiho","Miyano Shiho","Sherry"]],
     ["Yu-Gi-Oh!","Comment s'appelle le pharaon dont l'esprit habite le Puzzle du Millenium ?","Atem",["Yami Yugi","Atem Yami Yugi","Pharaon Atem"]],
-    ["Sailor Moon","Quel est le vrai nom de Tuxedo Mask ?","Mamoru Chiba",["Mamoru","Chiba Mamoru","Endymion","Darien Shields"]]
-  ],
-  eleve: [
+    ["Sailor Moon","Quel est le vrai nom de Tuxedo Mask ?","Mamoru Chiba",["Mamoru","Chiba Mamoru","Endymion","Darien Shields"]],
     ["Naruto","Quelle technique de scellement Minato utilise-t-il, au prix de sa vie, contre Kurama ?","Shiki Fujin",["Shiki Fuin","Sceau du dieu de la mort","Sceau du Faucheur","Sceau de la mort","Dead Demon Consuming Seal","Reaper Death Seal"]],
     ["Death Note","Comment s'appelle l'orphelinat où ont grandi Near et Mello ?","Wammy's House",["Wammy House","Wammys House","Maison de Wammy","Wammy's"]],
     ["Fairy Tail","Comment s'appelle le premier maître de la guilde ?","Mavis Vermillion",["Mavis","Mavis Vermilion"]],
@@ -9107,6 +9152,27 @@ const QUIZ_BANK_MULTIVERS = {
     ["Détective Conan","Quel est le nom de code de Shiho Miyano dans l'Organisation ?","Sherry",[]],
     ["Yu-Gi-Oh!","Comment s'appelle le créateur du jeu Duel de Monstres ?","Maximillion Pegasus",["Pegasus","Maximilian Pegasus","Maximillion J. Pegasus"]],
     ["Sailor Moon","Quelle guerrière garde la porte du temps ?","Sailor Pluton",["Sailor Pluto","Pluton","Pluto","Setsuna Meioh","Setsuna"]]
+  ],
+  eleve: [
+    ["Naruto","Pourquoi Itachi a-t-il massacré le clan Uchiwa ?","Pour empêcher un coup d'État du clan et une guerre civile, sur ordre secret des dirigeants de Konoha, en épargnant Sasuke.",[],["empêcher un coup d'État ou une guerre civile","sur ordre secret de Konoha"]],
+    ["Death Note","Pourquoi L a-t-il organisé l'émission télévisée avec Lind L. Tailor ?","Pour localiser Kira dans la région du Kantô et vérifier qu'il tue avec un visage et un nom.",[],["localiser Kira dans la région du Kantô"]],
+    ["L'Attaque des Titans","Pourquoi Ymir Fritz est-elle restée soumise à la lignée royale pendant 2 000 ans ?","Par amour pour le roi Fritz, qui l'avait pourtant asservie.",[],["son amour pour le roi Fritz"]],
+    ["Hunter x Hunter","Quelle condition mortelle Kurapika s'impose-t-il pour renforcer sa Chaîne du Jugement ?","S'il l'utilise sur quelqu'un qui n'est pas membre de la Brigade fantôme, il meurt.",[],["il meurt s'il l'utilise sur un non-membre de la Brigade fantôme"]],
+    ["Demon Slayer","Pourquoi Muzan cherche-t-il la fleur araignée bleue ?","Pour se débarrasser de sa faiblesse au soleil et devenir immortel.",[],["vaincre sa faiblesse au soleil"]],
+    ["Jujutsu Kaisen","Pourquoi Gojo a-t-il été scellé pendant l'incident de Shibuya ?","Kenjaku l'a piégé dans le Royaume carcéral pour écarter le sorcier le plus puissant de son plan.",[],["piège de Kenjaku dans le Royaume carcéral","écarter le sorcier le plus puissant"]],
+    ["One Piece","Pourquoi Ace a-t-il quitté l'équipage de Barbe Blanche ?","Pour traquer Barbe Noire, qui avait tué son camarade Satch, commandant de Barbe Blanche.",[],["traquer Barbe Noire","Barbe Noire a tué Satch"]],
+    ["Bleach","Pourquoi Aizen a-t-il trahi la Soul Society ?","Pour renverser le Roi des Âmes et prendre sa place afin de régner sur le monde.",[],["renverser le Roi des Âmes","prendre sa place"]],
+    ["Code Geass","Pourquoi Lelouch a-t-il orchestré le « Zero Requiem » ?","Pour devenir l'ennemi du monde puis se faire tuer par Zero, afin d'unir l'humanité dans la paix.",[],["devenir l'ennemi de tous","mourir pour unir le monde"]],
+    ["Neon Genesis Evangelion","Pourquoi Gendo Ikari mène-t-il le Projet de complémentarité de l'humanité ?","Pour retrouver sa femme Yui, disparue.",[],["retrouver Yui"]],
+    ["Vinland Saga","Pourquoi Thorfinn rejoint-il la bande d'Askeladd ?","Pour le défier en duel et venger son père Thors.",[],["défier Askeladd en duel","venger Thors"]],
+    ["Berserk","Pourquoi Griffith sacrifie-t-il la Troupe du Faucon ?","Pour renaître en Femto, membre de la Main de Dieu, et réaliser son rêve d'un royaume.",[],["devenir Femto / rejoindre la Main de Dieu","réaliser son rêve de royaume"]],
+    ["Re:Zero","Pourquoi Subaru ne peut-il pas révéler à autrui son pouvoir de retour par la mort ?","Parce que la Sorcière de l'Envie lui serre le cœur dès qu'il essaie.",[],["la Sorcière de l'Envie l'en empêche","elle lui serre le cœur"]],
+    ["Spy x Family","Pourquoi Loid doit-il se rapprocher de Donovan Desmond ?","Pour éviter une guerre entre Westalis et Ostania.",[],["éviter une guerre entre Westalis et Ostania"]],
+    ["Blue Lock","Dans quel but le projet Blue Lock a-t-il été créé ?","Former l'attaquant le plus égoïste du monde pour que le Japon gagne la Coupe du monde.",[],["former l'attaquant le plus égoïste","gagner la Coupe du monde"]],
+    ["Dr. Stone","Comment Senku est-il resté conscient pendant 3 700 ans ?","En comptant les secondes sans s'arrêter.",[],["il a compté les secondes"]],
+    ["Fullmetal Alchemist","Pourquoi la transmutation humaine des frères Elric a-t-elle échoué ?","Ramener un mort est un tabou : la Vérité a pris en échange une partie de leur corps.",[],["ramener un mort est impossible ou tabou","la Vérité prélève un prix"]],
+    ["Steins;Gate","Pourquoi Okabe garde-t-il ses souvenirs quand la ligne temporelle change ?","Grâce à son pouvoir, le Reading Steiner.",[],["Reading Steiner"]],
+    ["Sword Art Online","Pourquoi Kirito est-il le seul à manier deux épées dans Aincrad ?","Parce qu'il a obtenu la compétence unique « Dual Blades », donnée au joueur aux réflexes les plus rapides.",[],["compétence unique Dual Blades","réflexes les plus rapides"]]
   ]
 };
 
@@ -9246,7 +9312,15 @@ const QUIZ_BANK_CG = {
     ["Quel est le plus petit pays d'Afrique par sa superficie ?","Seychelles",["Les Seychelles"]],
     ["Quel est le plus long fleuve d'Afrique de l'Ouest ?","Le Niger",["Niger"]],
     ["Quel peuple a fondé la ville de Carthage ?","Les Phéniciens",["Phéniciens","Phéniciens"]],
-    ["En quelle année a eu lieu la catastrophe nucléaire de Tchernobyl ?","1986",[]]
+    ["En quelle année a eu lieu la catastrophe nucléaire de Tchernobyl ?","1986",[]],
+    ["Pourquoi la Première Guerre mondiale a-t-elle éclaté en 1914 ?","À la suite de l'assassinat de l'archiduc François-Ferdinand à Sarajevo, qui a déclenché le jeu des alliances.",[],["assassinat de l'archiduc François-Ferdinand","système d'alliances"]],
+    ["Pourquoi le ciel est-il bleu ?","Parce que l'atmosphère diffuse davantage la lumière bleue du Soleil (diffusion de Rayleigh).",[],["diffusion de la lumière bleue par l'atmosphère"]],
+    ["Pourquoi la Lune montre-t-elle toujours la même face à la Terre ?","Parce que sa rotation sur elle-même dure autant que sa révolution autour de la Terre (rotation synchrone).",[],["rotation synchrone","même durée de rotation et de révolution"]],
+    ["Pourquoi y a-t-il des saisons sur Terre ?","À cause de l'inclinaison de l'axe de rotation de la Terre, et non de la distance au Soleil.",[],["inclinaison de l'axe de la Terre"]],
+    ["Pourquoi un bateau en acier flotte-t-il ?","À cause de la poussée d'Archimède : il déplace un volume d'eau dont le poids égale le sien.",[],["poussée d'Archimède"]],
+    ["Pourquoi le mur de Berlin a-t-il été construit en 1961 ?","Pour empêcher les Allemands de l'Est de fuir vers Berlin-Ouest.",[],["empêcher la fuite des Allemands de l'Est vers l'Ouest"]],
+    ["Pourquoi Galilée a-t-il été condamné par l'Église en 1633 ?","Pour avoir défendu l'héliocentrisme : la Terre tourne autour du Soleil.",[],["défense de l'héliocentrisme"]],
+    ["Pourquoi l'eau de mer est-elle salée ?","Parce que l'érosion et les rivières apportent des sels minéraux à l'océan, qui s'y accumulent quand l'eau s'évapore.",[],["sels minéraux apportés par l'érosion et les rivières","l'évaporation laisse les sels"]]
   ]
 };
 
@@ -9256,16 +9330,17 @@ function buildBankQuestion(category, row) {
   const question = multivers ? row[1] : row[0];
   const answer = multivers ? row[2] : row[1];
   const alts = (multivers ? row[3] : row[2]) || [];
+  const keypoints = (multivers ? row[4] : row[3]) || [];
 
   return {
     type: 'text',
-    answerType: 'court',
+    answerType: keypoints.length ? 'explication' : 'court',
     person: false,
     univers,
     question,
     answer,
     alts,
-    keypoints: [],
+    keypoints,
     histKeys: [{ key: `q:${normalizeLoose(question)}`, label: question }]
   };
 }
@@ -9298,14 +9373,29 @@ async function prepareBankQuizQuestions(session, notify = null) {
     }
   }
 
-  const isFresh = q => !history.keys.has(`q:${normalizeLoose(q.question)}`);
+  const keyOf = q => `q:${normalizeLoose(q.question)}`;
+  const isFresh = q => !history.keys.has(keyOf(q));
+  const askedAt = q => history.times?.get(keyOf(q)) || 0;
+
+  // Dernière fois qu'un univers a été interrogé : les univers jamais ou le moins récemment utilisés passent d'abord
+  const universeLast = new Map();
+  for (const q of [...fromBank, ...fromReserve]) {
+    const t = askedAt(q);
+    const u = normalizeLoose(q.univers || '');
+    if (u && t > (universeLast.get(u) || 0)) universeLast.set(u, t);
+  }
+  const byUniverseRotation = list =>
+    shuffleInPlace([...list]).sort(
+      (a, b) => (universeLast.get(normalizeLoose(a.univers || '')) || 0) - (universeLast.get(normalizeLoose(b.univers || '')) || 0)
+    );
+
+  // Questions déjà posées : les plus anciennes d'abord, jamais celles posées il y a peu
+  const byOldest = list => shuffleInPlace([...list]).sort((a, b) => askedAt(a) - askedAt(b));
 
   const build = extra => [
     ...extra,
-    ...shuffleInPlace(fromBank.filter(isFresh)),
-    ...shuffleInPlace(fromReserve.filter(isFresh)),
-    ...shuffleInPlace(fromBank.filter(q => !isFresh(q))),
-    ...shuffleInPlace(fromReserve.filter(q => !isFresh(q)))
+    ...byUniverseRotation([...fromBank, ...fromReserve].filter(isFresh)),
+    ...byOldest([...fromBank, ...fromReserve].filter(q => !isFresh(q)))
   ];
 
   const pick = candidates => {
@@ -9392,7 +9482,7 @@ function quizLevelInstruction(category, level) {
       return "FACILE : un fan qui a vu les premiers épisodes répond sans réfléchir (héros, lieu ou technique emblématique, début de l'histoire). Exemple de difficulté (ne le reprends pas) : « Comment s'appelle le village caché d'où vient Naruto ? »";
     }
     if (level === 'eleve') {
-      return "DIFFICILE (réservé aux fans assidus qui ont revu ou relu l'œuvre) : un détail précis que même un fan qui a tout vu ne retrouve pas facilement : nom d'un personnage secondaire, d'une arme, d'un navire, d'un lieu ou d'une technique précise, origine d'un pouvoir, premier utilisateur, événement d'un arc précis. INTERDIT : le héros, le méchant principal, la technique la plus célèbre, le lieu de départ, un nombre ou un nom que tout le monde connaît. Si un fan moyen peut répondre sans réfléchir, la question est TROP FACILE. Exemples de difficulté (ne les reprends pas) : « Comment s'appelle le navire de Gol D. Roger ? », « Comment s'appelle le tout premier détenteur de One For All ? »";
+      return "DIFFICILE (réservé aux fans experts) : questions de COMPRÉHENSION PROFONDE du scénario : les motivations exactes d'un personnage, le but précis d'un plan, le fonctionnement d'un pouvoir ou d'une règle, la cause ou la conséquence d'un événement (« Pourquoi... ? », « Dans quel but... ? », « Comment... ? »). INTERDIT : les noms et les faits que tout fan connaît (héros, méchant principal, technique ou lieu célèbre), les questions de simple nom. Si un fan moyen peut répondre sans réfléchir, la question est TROP FACILE. Exemple de difficulté (ne le reprends pas) : « Pourquoi Itachi a-t-il massacré le clan Uchiwa ? »";
     }
     return "MOYEN : niveau fan régulier ; pas une question que quelqu'un ayant vu quelques épisodes saurait, mais rien d'impossible ; noms de techniques, personnages secondaires importants, déroulement d'arcs. Exemple de difficulté (ne le reprends pas) : « Quel souffle Tanjiro utilise-t-il au début de son entraînement ? »";
   }
@@ -9401,7 +9491,7 @@ function quizLevelInstruction(category, level) {
     return "FACILE : culture de base que presque tout le monde connaît (capitales très célèbres, planètes, animaux, couleurs, grands monuments). Exemple de difficulté (ne le reprends pas) : « Quelle planète est la plus proche du Soleil ? »";
   }
   if (level === 'eleve') {
-    return "DIFFICILE (adulte cultivé ou étudiant) : histoire précise (traités, batailles, dates), sciences (éléments, lois, formules), littérature et arts d'auteurs étrangers, géographie moins connue (capitales de pays moyens, fleuves, sommets), mais réponse unique et incontestable. INTERDIT : capitales ou personnages très célèbres, dates scolaires de base, tout ce qu'un collégien sait. Exemples de difficulté (ne les reprends pas) : « Quel traité de 1494 a partagé le Nouveau Monde entre l'Espagne et le Portugal ? », « Quel élément chimique a pour symbole W ? »";
+    return "DIFFICILE (adulte cultivé ou étudiant) : histoire précise (traités, batailles, causes), sciences (lois, formules, explications de phénomènes), littérature et arts d'auteurs étrangers, géographie moins connue, mais réponse claire et incontestable. INTERDIT : capitales ou personnages très célèbres, dates scolaires de base, tout ce qu'un collégien sait. Exemples de difficulté (ne les reprends pas) : « Quel traité de 1494 a partagé le Nouveau Monde entre l'Espagne et le Portugal ? », « Pourquoi les saisons existent-elles ? »";
   }
   return "MOYEN : niveau lycée / curieux ; il faut avoir un peu appris ou lu pour répondre (capitales moins évidentes, dates majeures, auteurs, découvertes). Exemple de difficulté (ne le reprends pas) : « Quelle est la capitale de l'Australie ? »";
 }
@@ -9462,13 +9552,14 @@ async function quizLlmJson(prompt, { prefer = 'gemini', maxTokens = 3500, temper
   throw lastError || new Error('Aucune IA disponible pour les questions.');
 }
 
-function quizCandidateLooksValid(question, answer) {
-  if (question.length < 15 || question.length > 230) return false;
+function quizCandidateLooksValid(question, answer, type = 'court') {
+  const long = type === 'explication';
+  if (question.length < 15 || question.length > (long ? 260 : 230)) return false;
   if (!/\?\s*$/.test(question)) return false;
   if (!/^[A-ZÀ-ÖØ-Þ«"'(0-9]/.test(question)) return false;
-  if (!answer || answer.length > 60 || answer.split(/\s+/).length > 6) return false;
+  if (!answer || answer.length > (long ? 220 : 60) || answer.split(/\s+/).length > (long ? 38 : 6)) return false;
   if (/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}]/u.test(question + answer)) return false;
-  if (answer.length > 3 && normalizeLoose(question).includes(normalizeLoose(answer))) return false;
+  if (!long && answer.length > 3 && normalizeLoose(question).includes(normalizeLoose(answer))) return false;
   return true;
 }
 
@@ -9481,8 +9572,8 @@ async function verifyQuizQuestions(list, level = 'moyen', category = 'multivers'
   let blind;
   try {
     const out = await quizLlmJson(
-      `Réponds de façon brève et exacte à chaque question de quiz. Si tu n'es pas certain, mets "?".\n\n${numbered}\n\nRéponds en JSON : {"items":[{"n":1,"answer":"..."}]}`,
-      { prefer: 'groq', maxTokens: 2000, temperature: 0 }
+      `Réponds de façon exacte à chaque question de quiz : en quelques mots pour une question de nom ou de fait, en UNE phrase courte pour une question « pourquoi / comment / dans quel but ». Si tu n'es pas certain, mets "?".\n\n${numbered}\n\nRéponds en JSON : {"items":[{"n":1,"answer":"..."}]}`,
+      { prefer: 'groq', maxTokens: 2500, temperature: 0 }
     );
     blind = out.data;
   } catch (error) {
@@ -9495,18 +9586,19 @@ async function verifyQuizQuestions(list, level = 'moyen', category = 'multivers'
 
   const multivers = category === 'multivers';
   const rows = list
-    .map(
-      (q, i) =>
-        `${i + 1}. ${q.univers ? `[${q.univers}] ` : ''}${q.question} | Réponse proposée : ${q.answer} | Réponse indépendante : ${given.get(i + 1) || '?'}`
-    )
+    .map((q, i) => {
+      const head = `${i + 1}. ${q.univers ? `[${q.univers}] ` : ''}${q.question} | Réponse proposée : ${q.answer}`;
+      const keys = q.answerType === 'explication' ? ` | Idées essentielles attendues : ${(q.keypoints || []).join(' ; ')}` : '';
+      return `${head}${keys} | Réponse indépendante : ${given.get(i + 1) || '?'}`;
+    })
     .join('\n');
 
   let verdict;
   try {
     const out = await quizLlmJson(
       `Tu es relecteur EXIGEANT d'un quiz francophone ${multivers ? 'sur les animés, mangas et manhwas' : 'de culture générale'}. Pour chaque ligne, réponds :
-- "same" : true si la réponse proposée et la réponse indépendante désignent la même chose (écritures, VO/VF, forme courte acceptées) ;
-- "ok" : true SEULEMENT si la réponse proposée est exacte, si tout ce que la question affirme est vrai, si la question est claire, sensée, bien écrite en français, compréhensible seule, et n'admet qu'UNE seule bonne réponse (pas de double volet, pas de record contestable, pas de donnée qui change avec le temps) ;
+- "same" : true si la réponse proposée et la réponse indépendante désignent la même chose (écritures, VO/VF, forme courte acceptées). Pour une question « pourquoi / comment » : true si les deux réponses expriment la même idée essentielle, même avec des mots différents ;
+- "ok" : true SEULEMENT si la réponse proposée est exacte, si tout ce que la question affirme est vrai, si la question est claire, sensée, bien écrite en français, compréhensible seule, et n'admet qu'UNE seule bonne réponse (pas de double volet, pas de record contestable, pas de donnée qui change avec le temps). Pour une question « pourquoi / comment » : ok seulement si la réponse correspond à ce que l'œuvre ou les faits établissent CLAIREMENT (jamais une interprétation de fan, une théorie ou un point débattu) et si les idées essentielles attendues sont exactes et suffisantes ;
 ${multivers ? '- "univers_ok" : true si la question ET la réponse appartiennent bien à l\'univers indiqué entre crochets, sinon false ;\n' : ''}- "difficulte" : entier de 1 à 5, noté SÉVÈREMENT (en cas de doute, mets la note la plus BASSE) : 1 = connu de tout le monde, même sans connaître l'œuvre ou le sujet ; 2 = connu de quelqu'un qui a vu quelques épisodes ou fait des études de base ; 3 = connu d'un fan régulier ou d'un lycéen sérieux ; 4 = connu seulement d'un fan assidu (qui a revu l'œuvre) ou d'un adulte très cultivé ; 5 = détail que très peu de gens connaissent.
 Au moindre doute, mets "ok" à false. Une question absurde, incohérente ou mal formulée est toujours rejetée.
 Niveau visé : ${quizLevelInstruction(category, level)}
@@ -9514,7 +9606,7 @@ Niveau visé : ${quizLevelInstruction(category, level)}
 ${rows}
 
 Réponds en JSON : {"items":[{"n":1,"same":true,"ok":true,${multivers ? '"univers_ok":true,' : ''}"difficulte":2}]}`,
-      { prefer: 'gemini', maxTokens: 2500, temperature: 0 }
+      { prefer: 'gemini', maxTokens: 3000, temperature: 0 }
     );
     verdict = out.data;
   } catch (error) {
@@ -9531,7 +9623,9 @@ Réponds en JSON : {"items":[{"n":1,"same":true,"ok":true,${multivers ? '"univer
     const v = byN.get(i + 1);
     if (!v) return false;
     const blindAnswer = given.get(i + 1);
-    const agrees = v.same === true || Boolean(blindAnswer && blindAnswer !== '?' && isQuizAnswerCorrect(blindAnswer, q));
+    const agrees =
+      v.same === true ||
+      (q.answerType !== 'explication' && Boolean(blindAnswer && blindAnswer !== '?' && isQuizAnswerCorrect(blindAnswer, q)));
     const ok = v.ok === true;
     const universeOk = !multivers || v.univers_ok === true;
     const d = Number(v.difficulte);
@@ -9560,6 +9654,20 @@ async function generateTextQuizQuestions(category, total, level = 'moyen', onPro
       [...questions.map(q => q.question), ...(opts.exclude || []).slice(-12), ...history.recent].slice(0, 30).join(' | ') ||
       'aucune';
 
+    // Niveau difficile : surtout des questions de compréhension (« pourquoi ? »), jugées sur le sens
+    const explicationShare = level === 'eleve' ? (category === 'multivers' ? 0.7 : 0.4) : 0;
+    const nExplication = Math.round(need * explicationShare);
+    const typeSpec = nExplication
+      ? `
+TYPES : exactement ${nExplication} question(s) de type "explication" (« Pourquoi... ? », « Dans quel but... ? », « Comment... ? », « Quelle est la conséquence de... ? »), les autres de type "court".
+- "explication" : "answer" = la réponse complète en 1 ou 2 phrases (30 mots maximum) ; "keypoints" = 2 à 3 idées essentielles que la réponse d'un joueur doit contenir. La réponse doit être CLAIREMENT établie par l'œuvre ou les faits (jamais une interprétation, une théorie ou un point débattu) ;
+- "court" : réponse de 1 à 5 mots, "keypoints" = [].
+`
+      : '';
+    const schema = nExplication
+      ? '"type":"court|explication","question":"...","answer":"...","keypoints":["..."],"alts":["variante acceptable"]'
+      : '"question":"...","answer":"...","alts":["variante acceptable"]';
+
     const prompt =
       category === 'multivers'
         ? `Tu es créateur de quiz, expert en animés, mangas et manhwas, et tu écris en français naturel.
@@ -9567,45 +9675,57 @@ Génère exactement ${need} questions de quiz de niveau ${quizLevelInstruction('
 
 UNIVERS : choisis ${need} univers DIFFÉRENTS (une seule question par univers) parmi : ${shuffleInPlace([...QUIZ_MULTIVERS_UNIVERSES]).slice(0, Math.max(need * 3, 24)).join(', ')}.
 Évite ces univers déjà utilisés ici : ${usedUnivers.slice(-20).join(', ') || 'aucun'}.
-
+${typeSpec}
 QUALITÉ — chaque question doit :
 - être claire, complète, grammaticalement correcte et naturelle, comme un fan qui lance un quiz à ses amis ;
 - porter sur un fait précis, CERTAIN et vérifiable de l'œuvre originale (canon) : jamais de théorie de fans, de classement de puissance, d'opinion, de numéro d'épisode ou de chapitre ;
-- avoir UNE seule bonne réponse courte (1 à 5 mots) qui ne figure pas dans la question ;
+- avoir UNE seule bonne réponse, qui ne figure pas dans la question ;
 - utiliser les noms de la VF/VOSTFR connus des fans francophones ;
 - respecter exactement le niveau demandé ;
 - si tu as le moindre doute sur la réponse, change de question.
 Questions déjà posées (interdites) : ${recent}.
-Réponds en JSON : {"questions":[{"univers":"nom de l'œuvre","question":"...","answer":"...","alts":["variante acceptable"]}]}`
+Réponds en JSON : {"questions":[{"univers":"nom de l'œuvre",${schema}}]}`
         : `Tu es créateur de quiz de culture générale, et tu écris en français naturel.
 Génère exactement ${need} questions de quiz de niveau ${quizLevelInstruction('cg', level)}
 
 THÈMES : varie les sujets (une seule question par thème dans ce lot) parmi : ${shuffleInPlace([...QUIZ_CG_TOPICS]).slice(0, Math.max(6, Math.min(need, QUIZ_CG_TOPICS.length))).join(' ; ')}.
-
+${typeSpec}
 QUALITÉ — chaque question doit :
 - être claire, complète, grammaticalement correcte et naturelle, comme à l'oral ;
-- avoir UNE seule bonne réponse courte (1 à 4 mots), précise et incontestable, qui ne figure pas dans la question ;
+- avoir UNE seule bonne réponse précise et incontestable, qui ne figure pas dans la question ;
 - JAMAIS de record contestable, de chiffre qui change avec le temps (population, classement), de sujet d'actualité ou de question piège ;
 - respecter exactement le niveau demandé ;
 - si tu as le moindre doute sur la réponse, change de question.
 Questions déjà posées (interdites) : ${recent}.
-Réponds en JSON : {"questions":[{"question":"...","answer":"...","alts":["variante acceptable"],"person":false}]}`;
+Réponds en JSON : {"questions":[{${schema},"person":false}]}`;
 
     try {
-      const { data } = await quizLlmJson(prompt, { prefer: 'gemini', maxTokens: 4000, temperature: 0.8 });
+      const { data } = await quizLlmJson(prompt, { prefer: 'gemini', maxTokens: 5000, temperature: 0.8 });
       const list = Array.isArray(data?.questions) ? data.questions : [];
       const batch = [];
 
       for (const item of list) {
         const question = String(item?.question || '').trim();
         const answer = String(item?.answer || '').trim();
-        if (!quizCandidateLooksValid(question, answer)) continue;
+        const type = nExplication && item?.type === 'explication' ? 'explication' : 'court';
+        if (!quizCandidateLooksValid(question, answer, type)) continue;
+
+        const keypoints =
+          type === 'explication'
+            ? (Array.isArray(item?.keypoints) ? item.keypoints : [])
+                .map(k => String(k || '').trim())
+                .filter(k => k && k.length <= 140)
+                .slice(0, 4)
+            : [];
+        if (type === 'explication' && !keypoints.length) continue;
 
         const key = normalizeLoose(question);
         const answerKey = normalizeLoose(answer);
         if (excludeKeys.has(key) || history.keys.has(`q:${key}`)) continue;
         if (questions.some(q => normalizeLoose(q.question) === key) || batch.some(q => normalizeLoose(q.question) === key)) continue;
-        if (usedAnswers.has(answerKey) || batch.some(q => normalizeLoose(q.answer) === answerKey)) continue;
+        if (type === 'court') {
+          if (usedAnswers.has(answerKey) || batch.some(q => q.answerType === 'court' && normalizeLoose(q.answer) === answerKey)) continue;
+        }
 
         let univers = '';
         if (category === 'multivers') {
@@ -9615,8 +9735,8 @@ Réponds en JSON : {"questions":[{"question":"...","answer":"...","alts":["varia
           if (batch.some(q => normalizeLoose(q.univers) === topic)) continue;
         }
 
-        let alts = cleanQuizAlts(item?.alts, question);
-        const person = category === 'cg' && item?.person === true;
+        let alts = type === 'explication' ? [] : cleanQuizAlts(item?.alts, question);
+        const person = category === 'cg' && type === 'court' && item?.person === true;
         if (person) {
           const tokens = significantTokens(answer);
           if (tokens.length >= 2) {
@@ -9627,13 +9747,13 @@ Réponds en JSON : {"questions":[{"question":"...","answer":"...","alts":["varia
 
         batch.push({
           type: 'text',
-          answerType: 'court',
+          answerType: type,
           person,
           univers,
           question,
           answer,
           alts,
-          keypoints: [],
+          keypoints,
           histKeys: [{ key: `q:${key}`, label: question }]
         });
       }
@@ -9642,7 +9762,7 @@ Réponds en JSON : {"questions":[{"question":"...","answer":"...","alts":["varia
       for (const q of verified) {
         if (questions.length >= total) break;
         questions.push(q);
-        usedAnswers.add(normalizeLoose(q.answer));
+        if (q.answerType === 'court') usedAnswers.add(normalizeLoose(q.answer));
         if (q.univers) usedUnivers.push(q.univers);
       }
 
@@ -9671,8 +9791,10 @@ Réponds en JSON : {"questions":[{"question":"...","answer":"...","alts":["varia
 
 const QUIZ_RESERVE_TARGET = 150;
 const QUIZ_RESERVE_BATCH = 10;
-const QUIZ_RESERVE_DAILY_BATCHES = 40; // plafond par jour pour ménager les quotas des IA
-const QUIZ_RESERVE_VERSION = 'v4';
+const QUIZ_FRESH_TARGET = 120; // questions neuves visées par catégorie et niveau
+const QUIZ_RESERVE_MAX_ROWS = 400;
+const QUIZ_RESERVE_DAILY_BATCHES = 50; // plafond par jour pour ménager les quotas des IA
+const QUIZ_RESERVE_VERSION = 'v5';
 let quizReserveDay = '';
 let quizReserveDayCount = 0;
 const quizReserveDemand = new Set();
@@ -9738,32 +9860,48 @@ async function refillQuizReserveOnce() {
   quizReserveBusy = true;
 
   try {
+    // On complète là où il reste le moins de questions NEUVES (jamais posées)
     let best = null;
     for (const category of ['multivers', 'cg']) {
+      const history = await loadQuizHistory(category);
       for (const level of ['facile', 'moyen', 'eleve']) {
-        const count = (await quizReserveRows(category, level)).length;
-        if (count < QUIZ_RESERVE_TARGET && (!best || count < best.count)) best = { category, level, count };
+        const parsed = [];
+        for (const row of await quizReserveRows(category, level)) {
+          try {
+            parsed.push({ id: row.id, question: String(JSON.parse(String(row.payload)).question || '') });
+          } catch {}
+        }
+        const bankTexts = bankQuestionTexts(category, level);
+        const isNew = text => !history.keys.has(`q:${normalizeLoose(text)}`);
+        const fresh = parsed.filter(p => isNew(p.question)).length + bankTexts.filter(isNew).length;
+        if (fresh < QUIZ_FRESH_TARGET && (!best || fresh < best.fresh)) best = { category, level, fresh, parsed, bankTexts };
       }
     }
     if (!best) return 'full';
 
-    const existing = [];
-    for (const row of await quizReserveRows(best.category, best.level)) {
-      try {
-        existing.push(JSON.parse(String(row.payload)).question);
-      } catch {}
+    // Réserve trop pleine : on retire les plus anciennes questions déjà posées pour faire de la place
+    if (best.parsed.length >= QUIZ_RESERVE_MAX_ROWS) {
+      const history = await loadQuizHistory(best.category);
+      const key = p => `q:${normalizeLoose(p.question)}`;
+      const oldest = best.parsed
+        .filter(p => history.keys.has(key(p)))
+        .sort((a, b) => (history.times.get(key(a)) || 0) - (history.times.get(key(b)) || 0))
+        .slice(0, 80);
+      for (const p of oldest) {
+        await executeDbWithRetry({ sql: 'DELETE FROM quiz_reserve WHERE id = ?', args: [p.id] }).catch(() => {});
+      }
     }
 
     const questions = await generateTextQuizQuestions(best.category, QUIZ_RESERVE_BATCH, best.level, null, {
       budgetMs: 90000,
-      exclude: [...existing, ...bankQuestionTexts(best.category, best.level)]
+      exclude: [...best.parsed.map(p => p.question), ...best.bankTexts]
     });
     quizReserveDayCount++;
 
     if (!questions.length) return 'fail';
     await quizReserveAdd(best.category, best.level, questions);
     logger.info(
-      { category: best.category, level: best.level, ajoutees: questions.length, total: best.count + questions.length },
+      { category: best.category, level: best.level, ajoutees: questions.length, neuves_avant: best.fresh },
       'Réserve quiz : questions ajoutées.'
     );
     return 'ok';
@@ -10215,7 +10353,9 @@ async function askNextAutoQuestion(session) {
 
     const q = session.questions[session.index];
     const number = session.index + 1;
-    const seconds = Math.round(AUTO_QUIZ_TIME_MS / 1000);
+    // Les questions d'explication (« pourquoi ? ») demandent une phrase : 35 secondes au lieu de 20
+  const timeMs = q.answerType === 'explication' ? 35000 : AUTO_QUIZ_TIME_MS;
+  const seconds = Math.round(timeMs / 1000);
 
     try {
       if (q.type === 'image') {
@@ -10259,7 +10399,7 @@ async function askNextAutoQuestion(session) {
       if (session.hintTimer) clearTimeout(session.hintTimer);
       await quizSend(jid, { text: `⏱️ Temps écoulé ! La réponse était : *${q.answer}*` }).catch(() => {});
       session.nextTimer = setTimeout(() => askNextAutoQuestion(session), 2500);
-    }, AUTO_QUIZ_TIME_MS);
+    }, timeMs);
 
     return;
   }
@@ -10600,7 +10740,7 @@ const KNOWN_COMMANDS = new Set([
   'img', 'play', 'video', 's', 'v', 'xi', 'reveal',
   'tag', 'tagall', 'htag', 'hidetag', 'onlyadmin', 'kick', 'add', 'annonce', 'clear',
   'on', 'off', 'restart', 'upt', 'menu', 'models',
-  'start', 'recap', 'tab', 'end', 'kayon', 'kayoff', 'resume', 'source', 'lens', 'voix', 'firewall', 'block', 'unblock', 'diag'
+  'start', 'recap', 'tab', 'end', 'kayon', 'kayoff', 'resume', 'source', 'lens', 'voix', 'firewall', 'block', 'unblock', 'diag', 'stock'
 ]);
 
 const COMMAND_ALIASES = { bloquer: 'block', debloquer: 'unblock', parefeu: 'firewall', antiban: 'firewall', ban: 'kick', spy: 'syp', synopsis: 'syp', sypnosis: 'syp', i: 'xi' };
@@ -10761,6 +10901,15 @@ async function processCommand(message) {
       return;
     }
     await handleDiagCommand(jid, message);
+    return;
+  }
+
+  if (command === 'stock') {
+    if (!ownerCommand) {
+      await sendReply(jid, '⛔ Cette commande est réservée à KAY≈DEN.', message);
+      return;
+    }
+    await handleStockCommand(jid, message);
     return;
   }
 
