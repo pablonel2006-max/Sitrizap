@@ -2598,6 +2598,21 @@ async function addRewards(jid, coins = 0, xp = 0) {
   return getUser(jid);
 }
 
+// Niveau dérivé de l'XP existante : le coût du niveau L est L × 100 XP.
+// Les seuils sont cumulatifs : niveau 1 = 0 XP, niveau 2 = 100 XP, niveau 3 = 300 XP, etc.
+function getLevelFromXp(xp) {
+  const safeXp = Math.max(0, Math.floor(Number(xp) || 0));
+  return Math.max(1, Math.floor((1 + Math.sqrt(1 + safeXp / 12.5)) / 2));
+}
+
+function getXpBoundsForLevel(level) {
+  const safeLevel = Math.max(1, Math.floor(Number(level) || 1));
+  return {
+    currentLevelXp: 50 * (safeLevel - 1) * safeLevel,
+    nextLevelXp: 50 * safeLevel * (safeLevel + 1)
+  };
+}
+
 function getRank(xp) {
   xp = Number(xp) || 0;
 
@@ -2706,7 +2721,7 @@ async function getLeaderboard(limit = 10) {
 
   const result = await db.execute({
     sql: `SELECT jid, coins, xp FROM users
-          ORDER BY xp DESC, coins DESC LIMIT ?`,
+          ORDER BY xp DESC, coins DESC, jid ASC LIMIT ?`,
     args: [safeLimit]
   });
 
@@ -2974,6 +2989,160 @@ function pangoEscape(text) {
   return String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
+
+// Indicatif téléphonique -> pays. Les indicatifs partagés ou ambigus (+1, +7)
+// ne sont volontairement pas devinés.
+const COUNTRY_DIAL_CODES = [
+  ['229','BJ','Bénin',['#008751','#FCD116','#E8112D'],'benin'],
+  ['237','CM','Cameroun',['#007A5E','#CE1126','#FCD116'],'cameroon'],
+  ['235','TD','Tchad',['#002664','#FECB00','#C60C30'],'vertical'],
+  ['236','CF','République centrafricaine',['#003082','#FFFFFF','#289728'],'horizontal'],
+  ['239','ST','Sao Tomé-et-Principe',['#12AD2B','#FFCE00','#D21034'],'horizontal'],
+  ['240','GQ','Guinée équatoriale',['#3E9A00','#FFFFFF','#E32118'],'horizontal'],
+  ['245','GW','Guinée-Bissau',['#CE1126','#FCD116','#009E49'],'vertical'],
+  ['225','CI',"Côte d’Ivoire",['#F77F00','#FFFFFF','#009E60'],'vertical'],
+  ['221','SN','Sénégal',['#00853F','#FDEF42','#E31B23'],'senegal'],
+  ['234','NG','Nigeria',['#008751','#FFFFFF','#008751'],'vertical'],
+  ['233','GH','Ghana',['#CE1126','#FCD116','#006B3F'],'ghana'],
+  ['228','TG','Togo',['#006A4E','#FCD116','#D21034'],'togo'],
+  ['226','BF','Burkina Faso',['#EF2B2D','#009E49','#FCD116'],'burkina'],
+  ['223','ML','Mali',['#14B53A','#FCD116','#CE1126'],'vertical'],
+  ['227','NE','Niger',['#E05206','#FFFFFF','#0DB02B'],'niger'],
+  ['224','GN','Guinée',['#CE1126','#FCD116','#009460'],'vertical'],
+  ['232','SL','Sierra Leone',['#1EB53A','#FFFFFF','#0072C6'],'horizontal'],
+  ['231','LR','Libéria',['#BF0A30','#FFFFFF','#002868'],'liberia'],
+  ['220','GM','Gambie',['#CE1126','#FFFFFF','#0C1C8C'],'gambia'],
+  ['238','CV','Cap-Vert',['#003893','#FFFFFF','#CF2027'],'capeverde'],
+  ['241','GA','Gabon',['#009E60','#FCD116','#3A75C4'],'horizontal'],
+  ['242','CG','Congo',['#009543','#FBDE4A','#DC241F'],'congo'],
+  ['243','CD','RD Congo',['#007FFF','#F7D618','#CE1021'],'drc'],
+  ['244','AO','Angola',['#CC092F','#000000','#FFCB00'],'angola'],
+  ['27','ZA','Afrique du Sud',['#007749','#FFB81C','#DE3831'],'southafrica'],
+  ['211','SS','Soudan du Sud',['#078930','#FFFFFF','#0F47AF'],'horizontal'],
+  ['249','SD','Soudan',['#D21034','#FFFFFF','#000000'],'horizontal'],
+  ['252','SO','Somalie',['#4189DD','#FFFFFF','#4189DD'],'horizontal'],
+  ['253','DJ','Djibouti',['#6AB2E7','#12AD2B','#D7141A'],'horizontal'],
+  ['291','ER','Érythrée',['#12AD2B','#4189DD','#EA0437'],'eritrea'],
+  ['20','EG','Égypte',['#CE1126','#FFFFFF','#000000'],'egypt'],
+  ['212','MA','Maroc',['#C1272D','#006233','#FFFFFF'],'morocco'],
+  ['213','DZ','Algérie',['#006233','#FFFFFF','#D21034'],'algeria'],
+  ['216','TN','Tunisie',['#E70013','#FFFFFF','#E70013'],'tunisia'],
+  ['251','ET','Éthiopie',['#078930','#FCDD09','#DA121A'],'horizontal'],
+  ['254','KE','Kenya',['#000000','#BB0000','#006600'],'kenya'],
+  ['256','UG','Ouganda',['#000000','#FCDC04','#D90000'],'uganda'],
+  ['255','TZ','Tanzanie',['#1EB53A','#00A3DD','#FCD116'],'tanzania'],
+  ['250','RW','Rwanda',['#00A1DE','#FAD201','#20603D'],'horizontal'],
+  ['257','BI','Burundi',['#CE1126','#FFFFFF','#1EB53A'],'burundi'],
+  ['260','ZM','Zambie',['#198A00','#EF7D00','#000000'],'zambia'],
+  ['263','ZW','Zimbabwe',['#006400','#FFD200','#D40000'],'zimbabwe'],
+  ['258','MZ','Mozambique',['#007168','#000000','#FCE100'],'mozambique'],
+  ['261','MG','Madagascar',['#FFFFFF','#FC3D32','#007E3A'],'madagascar'],
+  ['230','MU','Maurice',['#EA2839','#1A206D','#FFD500'],'horizontal'],
+  ['248','SC','Seychelles',['#003D88','#FCD856','#D62828'],'seychelles'],
+  ['269','KM','Comores',['#3A75C4','#FFFFFF','#CE1126'],'comoros'],
+  ['264','NA','Namibie',['#003580','#D21034','#009543'],'namibia'],
+  ['265','MW','Malawi',['#000000','#CE1126','#339E35'],'horizontal'],
+  ['266','LS','Lesotho',['#FFFFFF','#00209F','#009543'],'horizontal'],
+  ['267','BW','Botswana',['#75AADB','#FFFFFF','#000000'],'horizontal'],
+  ['268','SZ','Eswatini',['#3E5EB9','#FFD900','#B10C0C'],'horizontal'],
+  ['33','FR','France',['#0055A4','#FFFFFF','#EF4135'],'vertical'],
+  ['32','BE','Belgique',['#000000','#FCD116','#EF3340'],'vertical'],
+  ['41','CH','Suisse',['#D52B1E','#FFFFFF','#D52B1E'],'switzerland'],
+  ['49','DE','Allemagne',['#000000','#DD0000','#FFCE00'],'horizontal'],
+  ['44','GB','Royaume-Uni',['#012169','#FFFFFF','#C8102E'],'uk'],
+  ['353','IE','Irlande',['#169B62','#FFFFFF','#FF883E'],'vertical'],
+  ['34','ES','Espagne',['#AA151B','#F1BF00','#AA151B'],'spain'],
+  ['351','PT','Portugal',['#006600','#FF0000','#FF0000'],'portugal'],
+  ['39','IT','Italie',['#009246','#FFFFFF','#CE2B37'],'vertical'],
+  ['31','NL','Pays-Bas',['#AE1C28','#FFFFFF','#21468B'],'horizontal'],
+  ['46','SE','Suède',['#006AA7','#FECC00','#006AA7'],'sweden'],
+  ['47','NO','Norvège',['#BA0C2F','#FFFFFF','#00205B'],'norway'],
+  ['45','DK','Danemark',['#C60C30','#FFFFFF','#C60C30'],'denmark'],
+  ['48','PL','Pologne',['#FFFFFF','#DC143C','#DC143C'],'horizontal'],
+  ['30','GR','Grèce',['#0D5EAF','#FFFFFF','#0D5EAF'],'greece'],
+  ['52','MX','Mexique',['#006847','#FFFFFF','#CE1126'],'mexico'],
+  ['55','BR','Brésil',['#009739','#FFDF00','#002776'],'brazil'],
+  ['54','AR','Argentine',['#74ACDF','#FFFFFF','#74ACDF'],'horizontal'],
+  ['56','CL','Chili',['#D52B1E','#FFFFFF','#0039A6'],'chile'],
+  ['57','CO','Colombie',['#FCD116','#003893','#CE1126'],'colombia'],
+  ['81','JP','Japon',['#FFFFFF','#BC002D','#FFFFFF'],'japan'],
+  ['86','CN','Chine',['#DE2910','#FFDE00','#DE2910'],'china'],
+  ['91','IN','Inde',['#FF9933','#FFFFFF','#138808'],'india'],
+  ['62','ID','Indonésie',['#FF0000','#FFFFFF','#FF0000'],'horizontal'],
+  ['63','PH','Philippines',['#0038A8','#FFFFFF','#CE1126'],'philippines'],
+  ['60','MY','Malaisie',['#010066','#CC0001','#FFFFFF'],'malaysia'],
+  ['66','TH','Thaïlande',['#A51931','#FFFFFF','#2D2A4A'],'thailand'],
+  ['82','KR','Corée du Sud',['#FFFFFF','#CD2E3A','#0047A0'],'korea'],
+  ['84','VN','Viêt Nam',['#DA251D','#FFDE00','#DA251D'],'vietnam'],
+  ['966','SA','Arabie saoudite',['#006C35','#FFFFFF','#006C35'],'saudi'],
+  ['971','AE','Émirats arabes unis',['#00732F','#FFFFFF','#000000'],'uae'],
+  ['90','TR','Turquie',['#E30A17','#FFFFFF','#E30A17'],'turkey'],
+  ['98','IR','Iran',['#239F40','#FFFFFF','#DA0000'],'horizontal'],
+  ['61','AU','Australie',['#00008B','#FFFFFF','#C8102E'],'australia'],
+  ['64','NZ','Nouvelle-Zélande',['#00247D','#FFFFFF','#CC142B'],'australia']
+].map(([dial, iso, name, colors, style]) => ({ dial, iso, name, colors, style }))
+ .sort((a, b) => b.dial.length - a.dial.length);
+
+function countryFromJid(jid = '') {
+  // Les LID ne sont pas des numéros téléphoniques : ne jamais les interpréter comme indicatifs.
+  const normalized = String(jid || '').trim();
+  if (!/@(?:s\.whatsapp\.net|c\.us)$/i.test(normalized)) {
+    return { dial: '', iso: 'UN', name: 'Pays inconnu' };
+  }
+  const number = getNumber(normalized);
+  if (!number) return { dial: '', iso: 'UN', name: 'Pays inconnu' };
+  const country = COUNTRY_DIAL_CODES.find(item => number.startsWith(item.dial));
+  return country || { dial: '', iso: 'UN', name: 'Pays inconnu' };
+}
+
+function starPolygon(cx, cy, outer, inner, points = 5) {
+  const coords = [];
+  for (let i = 0; i < points * 2; i++) {
+    const radius = i % 2 === 0 ? outer : inner;
+    const angle = -Math.PI / 2 + i * Math.PI / points;
+    coords.push(`${(cx + Math.cos(angle) * radius).toFixed(1)},${(cy + Math.sin(angle) * radius).toFixed(1)}`);
+  }
+  return coords.join(' ');
+}
+
+function countryFlagSvg(country) {
+  const code = country?.iso || 'UN';
+  const [a, b, c] = country?.colors || ['#334155', '#64748B', '#334155'];
+  const rect = (x, y, w, h, color) => `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${color}"/>`;
+  let body = '';
+  switch (code) {
+    case 'BJ': body = rect(0,0,60,96,a)+rect(60,0,100,48,b)+rect(60,48,100,48,c); break;
+    case 'CM': body = rect(0,0,53.4,96,a)+rect(53.3,0,53.4,96,b)+rect(106.6,0,53.4,96,c)+`<polygon points="${starPolygon(80,48,15,6)}" fill="#FCD116"/>`; break;
+    case 'CI': case 'NG': case 'FR': case 'IE': case 'IT': case 'BE': case 'ML': case 'GN': case 'DZ': case 'MX':
+      body = rect(0,0,53.4,96,a)+rect(53.3,0,53.4,96,b)+rect(106.6,0,53.4,96,c); break;
+    case 'SN': body = rect(0,0,53.4,96,a)+rect(53.3,0,53.4,96,b)+rect(106.6,0,53.4,96,c)+`<polygon points="${starPolygon(80,48,14,6)}" fill="#00853F"/>`; break;
+    case 'GH': case 'BF': body = rect(0,0,160,32,a)+rect(0,32,160,32,b)+rect(0,64,160,32,c)+`<polygon points="${starPolygon(80,48,16,7)}" fill="#111111"/>`; break;
+    case 'TG': body = rect(0,0,160,19.2,'#006A4E')+rect(0,19.2,160,19.2,'#FCD116')+rect(0,38.4,160,19.2,'#006A4E')+rect(0,57.6,160,19.2,'#FCD116')+rect(0,76.8,160,19.2,'#006A4E')+rect(0,0,62,58,'#D21034')+`<polygon points="${starPolygon(31,29,13,5)}" fill="#FFFFFF"/>`; break;
+    case 'NE': body = rect(0,0,160,32,a)+rect(0,32,160,32,b)+rect(0,64,160,32,c)+`<circle cx="80" cy="48" r="14" fill="#E05206"/>`; break;
+    case 'SL': case 'GA': case 'EG': case 'NL': case 'PL': case 'AR': case 'ID': case 'TH': case 'ET': case 'RW': case 'IR': case 'ES': case 'CO': case 'UA':
+      body = rect(0,0,160,32,a)+rect(0,32,160,32,b)+rect(0,64,160,32,c); break;
+    case 'GM': body = rect(0,0,160,28,a)+rect(0,28,160,8,'#FFFFFF')+rect(0,36,160,24,b)+rect(0,60,160,8,'#FFFFFF')+rect(0,68,160,28,c); break;
+    case 'JP': body = rect(0,0,160,96,'#FFFFFF')+`<circle cx="80" cy="48" r="25" fill="#BC002D"/>`; break;
+    case 'CN': body = rect(0,0,160,96,'#DE2910')+`<polygon points="${starPolygon(37,29,17,7)}" fill="#FFDE00"/>`; break;
+    case 'IN': body = rect(0,0,160,32,'#FF9933')+rect(0,32,160,32,'#FFFFFF')+rect(0,64,160,32,'#138808')+`<circle cx="80" cy="48" r="12" fill="none" stroke="#000080" stroke-width="3"/>`; break;
+    case 'BR': body = rect(0,0,160,96,'#009739')+`<polygon points="80,12 148,48 80,84 12,48" fill="#FFDF00"/><circle cx="80" cy="48" r="23" fill="#002776"/>`; break;
+    case 'US': case 'LR': case 'MY': case 'PH': case 'AU': case 'NZ':
+      body = Array.from({length: 7}, (_,i)=>rect(0,i*96/7,160,96/7,i%2===0?'#C8102E':'#FFFFFF')).join('')+rect(0,0,67,51,'#012169')+`<polygon points="${starPolygon(33,25,12,5, code==='US'?5:5)}" fill="#FFFFFF"/>`; break;
+    case 'GB': body = rect(0,0,160,96,'#012169')+`<path d="M0 0L160 96M160 0L0 96" stroke="#FFFFFF" stroke-width="24"/><path d="M0 0L160 96M160 0L0 96" stroke="#C8102E" stroke-width="10"/><path d="M80 0V96M0 48H160" stroke="#FFFFFF" stroke-width="30"/><path d="M80 0V96M0 48H160" stroke="#C8102E" stroke-width="16"/>`; break;
+    case 'CH': body = rect(0,0,160,96,'#D52B1E')+rect(66,20,28,56,'#FFFFFF')+rect(52,34,56,28,'#FFFFFF'); break;
+    case 'DE': body = rect(0,0,160,32,'#000000')+rect(0,32,160,32,'#DD0000')+rect(0,64,160,32,'#FFCE00'); break;
+    case 'ZA': body = rect(0,0,160,48,'#DE3831')+rect(0,48,160,48,'#002395')+`<path d="M0 0L78 48L0 96Z" fill="#FFFFFF"/><path d="M0 7L68 48L0 89Z" fill="#FFB81C"/><path d="M0 16L58 48L0 80Z" fill="#000000"/><path d="M0 0L93 48L0 96" fill="none" stroke="#007749" stroke-width="27"/>`; break;
+    case 'UN': body = rect(0,0,160,96,'#263449')+`<text x="80" y="69" text-anchor="middle" font-size="60" font-family="sans-serif" font-weight="bold" fill="#FFFFFF">?</text>`; break;
+    default: {
+      const horizontal = country?.style === 'horizontal' || ['DE','NL','PL','ES','AR','ID','TH','ET','RW','IR','EG','CO','UA','GA','SL'].includes(code);
+      body = horizontal
+        ? rect(0,0,160,32,a)+rect(0,32,160,32,b)+rect(0,64,160,32,c)
+        : rect(0,0,53.4,96,a)+rect(53.3,0,53.4,96,b)+rect(106.6,0,53.4,96,c);
+    }
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="96" viewBox="0 0 160 96"><defs><clipPath id="flagClip"><rect x="0" y="0" width="160" height="96" rx="9"/></clipPath></defs><g clip-path="url(#flagClip)">${body}</g><rect x="1.5" y="1.5" width="157" height="93" rx="8" fill="none" stroke="#FFFFFF" stroke-opacity=".7" stroke-width="3"/></svg>`;
+}
+
 let rankerFontPath = null;
 function ensureRankerFont(fontB64) {
   if (rankerFontPath && fs.existsSync(rankerFontPath)) return rankerFontPath;
@@ -2984,157 +3153,101 @@ function ensureRankerFont(fontB64) {
 }
 
 async function renderRankerCard(data, sharpFn, fontB64) {
-  const W = 1000;
-  const H = 560;
+  const W = 1280;
+  const H = 720;
   const fontfile = ensureRankerFont(fontB64);
-
-  const xp = Math.max(0, Number(data.xp) || 0);
-  const level = Math.max(1, Number(data.level) || 1);
-  const coins = Math.max(0, Number(data.coins) || 0);
-  const currentLevelXp = Number(data.currentLevelXp) || 0;
-  const nextLevelXp = Math.max(Number(data.nextLevelXp) || 100, currentLevelXp + 1);
-  const ratio = Math.min(Math.max((xp - currentLevelXp) / (nextLevelXp - currentLevelXp), 0), 1);
-
   const rankClean = String(data.rankLabel || 'Rang E').replace(/[^A-Za-z0-9 ]/g, '').trim();
   const tier = RANKER_TIERS.find(t => t.name.toLowerCase() === rankClean.toLowerCase() || t.letter.toLowerCase() === rankClean.toLowerCase()) || RANKER_TIERS[RANKER_TIERS.length - 1];
-  const name = cardSafeText(data.username, 'Joueur', 18).toUpperCase();
-  const position = Number(data.position) > 0 ? `#${data.position} / ${Math.max(Number(data.totalUsers) || 1, 1)}` : 'NON CLASSE';
-
-  // ── Décor (sans texte) ──
-  const barX = 400, barY = 392, barW = 540, barH = 26;
-  const fillW = Math.max(Math.round(barW * ratio), ratio > 0 ? 18 : 0);
-
+  const username = cardSafeText(data.username, 'Joueur', 26).toUpperCase();
+  const country = data.country || { iso: 'UN', name: 'Pays inconnu' };
+  const modeLabel = data.mode === 'rank' ? 'XRANK' : data.mode === 'xp' ? 'XP PROFILE' : 'XPROFIL';
   const svg = `
 <svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#040814"/><stop offset="0.55" stop-color="#0a1330"/><stop offset="1" stop-color="#050b1c"/>
-    </linearGradient>
-    <linearGradient id="ring" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#38bdf8"/><stop offset="1" stop-color="#c084fc"/>
-    </linearGradient>
-    <linearGradient id="bar" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#38bdf8"/><stop offset="1" stop-color="#c084fc"/>
-    </linearGradient>
-    <linearGradient id="line" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#38bdf8" stop-opacity="0"/><stop offset="0.5" stop-color="#38bdf8" stop-opacity="0.9"/><stop offset="1" stop-color="#38bdf8" stop-opacity="0"/>
-    </linearGradient>
-    <radialGradient id="vig" cx="0.5" cy="0.45" r="0.75">
-      <stop offset="0.55" stop-color="#000" stop-opacity="0"/><stop offset="1" stop-color="#000" stop-opacity="0.55"/>
-    </radialGradient>
-    <pattern id="grid" width="34" height="34" patternUnits="userSpaceOnUse">
-      <path d="M34 0H0V34" fill="none" stroke="#38bdf8" stroke-opacity="0.07" stroke-width="1"/>
-    </pattern>
-    <filter id="glow" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="7"/></filter>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#030712"/><stop offset=".48" stop-color="#0A1732"/><stop offset="1" stop-color="#080B1C"/></linearGradient>
+    <linearGradient id="cyan" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#38BDF8"/><stop offset="1" stop-color="#2563EB"/></linearGradient>
+    <linearGradient id="purple" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#C084FC"/><stop offset="1" stop-color="#7C3AED"/></linearGradient>
+    <linearGradient id="bar" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#38BDF8"/><stop offset="1" stop-color="#A78BFA"/></linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M40 0H0V40" fill="none" stroke="#38BDF8" stroke-opacity=".065" stroke-width="1"/></pattern>
+    <radialGradient id="glow"><stop offset="0" stop-color="#2563EB" stop-opacity=".25"/><stop offset="1" stop-color="#2563EB" stop-opacity="0"/></radialGradient>
+    <filter id="softGlow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="12"/></filter>
   </defs>
-
-  <rect width="${W}" height="${H}" fill="url(#bg)"/>
-  <rect width="${W}" height="${H}" fill="url(#grid)"/>
-  <rect width="${W}" height="${H}" fill="url(#vig)"/>
-
-  <rect x="18" y="18" width="${W - 36}" height="${H - 36}" rx="20" fill="none" stroke="#38bdf8" stroke-width="5" opacity="0.55" filter="url(#glow)"/>
-  <rect x="18" y="18" width="${W - 36}" height="${H - 36}" rx="20" fill="none" stroke="#38bdf8" stroke-width="2.5"/>
-  <rect x="32" y="32" width="${W - 64}" height="${H - 64}" rx="14" fill="none" stroke="#38bdf8" stroke-opacity="0.28" stroke-width="1.2"/>
-
-  <g stroke="#7dd3fc" stroke-width="5" fill="none" stroke-linecap="round">
-    <path d="M18 70V40a22 22 0 0 1 22-22h30"/><path d="M${W - 18} 70V40a22 22 0 0 0-22-22h-30"/>
-    <path d="M18 ${H - 70}v30a22 22 0 0 0 22 22h30"/><path d="M${W - 18} ${H - 70}v30a22 22 0 0 1-22 22h-30"/>
-  </g>
-
-  <rect x="60" y="100" width="${W - 120}" height="2" fill="url(#line)"/>
-
-  <circle cx="215" cy="262" r="150" fill="#38bdf8" fill-opacity="0.07"/>
-  <circle cx="215" cy="262" r="132" fill="none" stroke="url(#ring)" stroke-width="9" opacity="0.6" filter="url(#glow)"/>
-  <circle cx="215" cy="262" r="130" fill="none" stroke="url(#ring)" stroke-width="6"/>
-
-  <polygon points="215,408 251,429 251,469 215,490 179,469 179,429" fill="#0b1226" stroke="${tier.color}" stroke-width="4"/>
-  <polygon points="215,408 251,429 251,469 215,490 179,469 179,429" fill="none" stroke="${tier.color}" stroke-width="9" opacity="0.35" filter="url(#glow)"/>
-
-  <g fill="#0f172a" fill-opacity="0.85" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="2">
-    <rect x="400" y="226" width="170" height="104" rx="12"/>
-    <rect x="585" y="226" width="170" height="104" rx="12"/>
-    <rect x="770" y="226" width="170" height="104" rx="12"/>
-  </g>
-
-  <rect x="${barX}" y="${barY}" width="${barW}" height="${barH}" rx="13" fill="#0f172a" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="2"/>
-  ${fillW > 0 ? `<rect x="${barX}" y="${barY}" width="${fillW}" height="${barH}" rx="13" fill="url(#bar)"/>` : ''}
-  <rect x="${barX}" y="${barY}" width="${fillW}" height="${Math.round(barH / 2)}" rx="13" fill="#fff" fill-opacity="0.12"/>
+  <rect width="1280" height="720" fill="url(#bg)"/>
+  <rect width="1280" height="720" fill="url(#grid)"/>
+  <circle cx="1040" cy="80" r="330" fill="url(#glow)"/>
+  <circle cx="170" cy="700" r="300" fill="url(#glow)"/>
+  <rect x="20" y="20" width="1240" height="680" rx="28" fill="none" stroke="#38BDF8" stroke-opacity=".55" stroke-width="2"/>
+  <path d="M20 100V48Q20 20 48 20H110M1260 100V48Q1260 20 1232 20H1170M20 620V672Q20 700 48 700H110M1260 620V672Q1260 700 1232 700H1170" fill="none" stroke="#7DD3FC" stroke-width="5" stroke-linecap="round"/>
+  <rect x="48" y="48" width="424" height="624" rx="24" fill="#0B1429" fill-opacity=".82" stroke="#38BDF8" stroke-opacity=".52" stroke-width="2"/>
+  <rect x="66" y="112" width="388" height="478" rx="22" fill="#111E36" stroke="#64748B" stroke-opacity=".45" stroke-width="2"/>
+  <rect x="510" y="48" width="722" height="624" rx="24" fill="#0B1429" fill-opacity=".55" stroke="#38BDF8" stroke-opacity=".24" stroke-width="1.5"/>
+  <path d="M540 96H1200" stroke="#38BDF8" stroke-opacity=".38" stroke-width="2"/>
+  <rect x="540" y="355" width="205" height="132" rx="16" fill="#101D35" stroke="#38BDF8" stroke-opacity=".5" stroke-width="2"/>
+  <rect x="765" y="355" width="205" height="132" rx="16" fill="#101D35" stroke="#38BDF8" stroke-opacity=".5" stroke-width="2"/>
+  <rect x="990" y="355" width="212" height="132" rx="16" fill="#101D35" stroke="#FBBF24" stroke-opacity=".42" stroke-width="2"/>
+  <rect x="540" y="558" width="662" height="30" rx="15" fill="#111C32" stroke="#38BDF8" stroke-opacity=".55" stroke-width="2"/>
+  <rect x="548" y="566" width="646" height="14" rx="7" fill="#1E293B"/>
+  <rect x="540" y="615" width="662" height="1.5" fill="#38BDF8" fill-opacity=".24"/>
+  <rect x="1008" y="118" width="194" height="82" rx="16" fill="#15162E" stroke="${tier.color}" stroke-width="2.5"/>
+  <rect x="1008" y="118" width="194" height="82" rx="16" fill="none" stroke="${tier.color}" stroke-opacity=".28" stroke-width="8"/>
 </svg>`;
 
   const layers = [];
-
-  // Avatar rond (photo de profil, sinon initiale)
-  const size = 232;
+  const photoW = 360;
+  const photoH = 430;
   let avatarPng = null;
   if (data.avatarBuffer) {
     try {
-      const mask = Buffer.from(`<svg width="${size}" height="${size}"><circle cx="${size / 2}" cy="${size / 2}" r="${size / 2}" fill="#fff"/></svg>`);
+      const mask = Buffer.from(`<svg width="${photoW}" height="${photoH}"><rect x="0" y="0" width="${photoW}" height="${photoH}" rx="18" fill="#fff"/></svg>`);
       avatarPng = await sharpFn(data.avatarBuffer)
-        .resize(size, size, { fit: 'cover' })
+        .rotate()
+        .resize(photoW, photoH, { fit: 'cover', position: 'attention' })
         .ensureAlpha()
         .composite([{ input: mask, blend: 'dest-in' }])
         .png()
         .toBuffer();
-    } catch {
-      avatarPng = null;
+    } catch (error) {
+      logger.debug({ error: error?.message }, 'Photo de profil non exploitable pour la carte.');
     }
   }
   if (!avatarPng) {
-    const bgCircle = Buffer.from(
-      `<svg width="${size}" height="${size}"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1e3a8a"/><stop offset="1" stop-color="#581c87"/></linearGradient></defs><circle cx="${size / 2}" cy="${size / 2}" r="${size / 2}" fill="url(#g)"/></svg>`
-    );
-    avatarPng = await sharpFn(bgCircle).png().toBuffer();
+    const placeholder = `<svg xmlns="http://www.w3.org/2000/svg" width="${photoW}" height="${photoH}"><defs><linearGradient id="p" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#164E8A"/><stop offset="1" stop-color="#581C87"/></linearGradient></defs><rect width="100%" height="100%" rx="18" fill="url(#p)"/><circle cx="180" cy="165" r="84" fill="#C4B5FD" fill-opacity=".18"/><path d="M58 430Q70 280 180 280Q290 280 302 430Z" fill="#C4B5FD" fill-opacity=".20"/></svg>`;
+    avatarPng = await sharpFn(Buffer.from(placeholder)).png().toBuffer();
   }
-  layers.push({ input: avatarPng, left: 215 - size / 2, top: 262 - size / 2 });
+  layers.push({ input: avatarPng, left: 80, top: 136 });
 
-  // Texte : une image par morceau (police intégrée, aucun accent perdu)
-  const text = async (markup, { size: px = 24, color = '#ffffff', width, left, top, centerX, centerY, rightX, spacing } = {}) => {
+  const flagPng = await sharpFn(Buffer.from(countryFlagSvg(country))).resize(174, 104).png().toBuffer();
+  layers.push({ input: flagPng, left: 548, top: 226 });
+
+  const text = async (markup, { size: px = 24, color = '#FFFFFF', left = 0, top = 0, centerX, centerY, rightX, width } = {}) => {
     const span = `<span foreground="${color}">${markup}</span>`;
     const { data: buf, info } = await sharpFn({
-      text: { text: span, font: `SitriTektur ${px}`, fontfile, rgba: true, dpi: 72, ...(width ? { width } : {}), ...(spacing ? { spacing } : {}) }
-    })
-      .png()
-      .toBuffer({ resolveWithObject: true });
-
-    let x = left ?? 0;
-    let y = top ?? 0;
+      text: { text: span, font: `SitriTektur ${px}`, fontfile, rgba: true, dpi: 72, ...(width ? { width } : {}) }
+    }).png().toBuffer({ resolveWithObject: true });
+    let x = left;
+    let y = top;
     if (centerX !== undefined) x = Math.round(centerX - info.width / 2);
     if (centerY !== undefined) y = Math.round(centerY - info.height / 2);
     if (rightX !== undefined) x = Math.round(rightX - info.width);
     layers.push({ input: buf, left: Math.max(0, x), top: Math.max(0, y) });
   };
 
-  const initial = cardSafeText(data.username, 'J', 1).toUpperCase();
-  if (!data.avatarBuffer || !avatarPng) {
-    await text(pangoEscape(initial), { size: 110, color: '#e2e8f0', centerX: 215, centerY: 262 });
-  }
+  await text('SITRI-NEL  /  MEMBER CARD', { size: 25, color: '#7DD3FC', left: 78, top: 70 });
+  await text('PHOTO DE PROFIL', { size: 17, color: '#94A3B8', left: 80, top: 592 });
+  await text(modeLabel, { size: 19, color: '#C084FC', rightX: 442, top: 592 });
+  await text('PLAYER STATISTICS', { size: 22, color: '#7DD3FC', left: 546, top: 66 });
+  await text(pangoEscape(username), { size: username.length > 21 ? 39 : username.length > 15 ? 46 : 54, color: '#F8FAFC', left: 548, top: 126, width: 445 });
+  await text('COUNTRY', { size: 16, color: '#94A3B8', left: 744, top: 224 });
+  await text(pangoEscape(String(country.name || 'Pays inconnu').toUpperCase()), { size: String(country.name || '').length > 18 ? 25 : 31, color: '#F8FAFC', left: 744, top: 254, width: 245 });
+  await text(country.dial ? `+${country.dial}` : 'INDICATIF NON DISPONIBLE', { size: 17, color: '#94A3B8', left: 744, top: 300 });
+  await text(`RANG ${tier.letter}`, { size: 31, color: tier.color, centerX: 1105, top: 132 });
 
-  await text('[ STATUS ]', { size: 34, color: '#38bdf8', left: 62, top: 48 });
-  await text('SITRI-NEL  •  RANKER', { size: 22, color: '#94a3b8', rightX: W - 62, top: 58 });
-
-  await text(pangoEscape(name), { size: 54, color: '#f8fafc', left: 400, top: 112 });
-  await text(`CLASSE ${tier.letter}  •  ${pangoEscape(tier.name.toUpperCase())}`, { size: 26, color: tier.color, left: 402, top: 178 });
-
-  await text(tier.letter, { size: tier.letter.length > 1 ? 36 : 46, color: tier.color, centerX: 215, centerY: 449 });
-  await text('RANG', { size: 18, color: '#94a3b8', centerX: 215, top: 496 });
-
-  const boxes = [
-    { x: 400, label: 'NIVEAU', value: String(level), color: '#f8fafc' },
-    { x: 585, label: 'XP', value: String(xp), color: '#38bdf8' },
-    { x: 770, label: 'XCOINS', value: String(coins), color: '#fbbf24' }
-  ];
-  for (const box of boxes) {
-    await text(box.label, { size: 18, color: '#94a3b8', centerX: box.x + 85, top: 238 });
-    const px = box.value.length > 6 ? 30 : box.value.length > 4 ? 38 : 50;
-    await text(pangoEscape(box.value), { size: px, color: box.color, centerX: box.x + 85, centerY: 292 });
-  }
-
-  await text('PROGRESSION', { size: 18, color: '#94a3b8', left: 402, top: 360 });
-  await text(`${Math.round(ratio * 100)} %`, { size: 18, color: '#e2e8f0', rightX: 940, top: 360 });
-  await text(`XP  ${xp} / ${nextLevelXp}`, { size: 20, color: '#e2e8f0', left: 402, top: 428 });
-
-  await text('CLASSEMENT', { size: 20, color: '#94a3b8', left: 402, top: 474 });
-  await text(pangoEscape(position), { size: 30, color: '#c084fc', rightX: 940, top: 466 });
+  await text('LEVEL', { size: 18, color: '#94A3B8', centerX: 642, top: 374 });
+  await text('XP TOTAL', { size: 18, color: '#94A3B8', centerX: 867, top: 374 });
+  await text('XCOINS', { size: 18, color: '#FBBF24', centerX: 1096, top: 374 });
+  await text('LEVEL PROGRESS', { size: 18, color: '#94A3B8', left: 542, top: 516 });
+  await text('RANK POSITION', { size: 18, color: '#94A3B8', left: 542, top: 632 });
+  await text('KAY≈DEN  •  SITRI-NEL', { size: 17, color: '#64748B', rightX: 1200, top: 632 });
 
   const png = await sharpFn(Buffer.from(svg)).composite(layers).png().toBuffer();
   return png;
@@ -3143,192 +3256,10 @@ async function renderRankerCard(data, sharpFn, fontB64) {
 // Police Tektur (SIL OFL 1.1), réduite aux caractères latins et renommée pour un rendu identique partout
 const RANKER_FONT_B64 = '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REZMVAAaY3lybAAaZ3JlawAabGF0bgAeABQAAAAQAAJDQVQgACpOTEQgAEYAAP//AAoAAwAEAAUABgAHAAgACQAKAAsADAAA//8ACwABAAMABAAFAAYABwAIAAkACgALAAwAAP//AAwAAAACAAMABAAFAAYABwAIAAkACgALAAwADWxpZ2EAUGxvY2wAVmxvY2wAXHBudW0AYnNzMDEAaHNzMDIAcnNzMDMAfHNzMDQAhnNzMDUAkHN1YnMAmnN1cHMAoHRudW0Apnplcm8ArAAAAAEABQAAAAEAAAAAAAEAAwAAAAEACQAGAAEACwAAAQAABgABAAwAAAEBAAYAAQANAAABAgAGAAEADgAAAQMABgABAA8AAAEEAAAAAQAHAAAAAQAGAAAAAQAIAAAAAQAKABAAIgBYAGYAegCwAMoBAAEOARwBNAFmAYgBugHQAfICBgAGAAAAAQAIAAEASgABAAgAAgAGABYAAQASAAEAAQASAAEAAAABAAEAMAABAAEAMAABAAAAAgABAAAAAQAIAAEAFABeAAEAAAABAAgAAQAGAF0AAQABAKMABgAAAAEACAABAEAAAgAKABwAAQAEAAEAWQABAAAAAQAAAAQAAQAEAAEAWgABAAAAAQAAAAQAAQAAAAEACAACAAoAAgBkAGUAAQACABAALgAEAAAAAQAIAAEAJgACAAoAFAABAAQAYgACABAAAgAGAAwAYwACABAAYwACAGQAAQACAA8AWQABAAAAAQAIAAEAIgAUAAEAAAABAAgAAQAUAB4AAQAAAAEACAABAAYACgACAAEAswC8AAAAAQAAAAEACAACABoACgC0ALUAtgC3ALgAuQC6ALsAvACzAAIAAgC+AMYAAADcANwACQABAAAAAQAIAAIADgAEANsA3ADdAN4AAQAEALMAvQDHANEAAQAAAAEACAACABYACAADAQIBAwEEAQUBBgEHAQgAAQAIAAIAPwBBAEMARQBHAEkASwABAAAAAQAIAAIAJAAEAAYADAAcAQkAAQAAAAEACAACAA4ABAAHAA0AHQEKAAEABAAFAAsAGwBNAAEAAAABAAgAAQAGAAEAAQABABQAAQAAAAEACAABAAYAAQABAAEAEgABAAEACAACAAAAFAACAAAAJAACd2R0aAEGAAB3Z2h0AQcAAQAEABAAAQAAAAIBEABkAAAAAQABAAABCQH0AAA=';
 
-async function generateProfileVisualCard({
-  username,
-  avatarBuffer,
-  level,
-  xp,
-  currentLevelXp,
-  nextLevelXp,
-  coins,
-  rankLabel,
-  position,
-  totalUsers,
-  mode = 'profil'
-}) {
-  // Carte « Ranker » (fenêtre de statut) : sharp + police intégrée, aucune dépendance supplémentaire
-  try {
-    const sharpMod = await import('sharp');
-    const sharpFn = sharpMod.default || sharpMod;
-    return await renderRankerCard(
-      { username, avatarBuffer, level, xp, currentLevelXp, nextLevelXp, coins, rankLabel, position, totalUsers },
-      sharpFn,
-      RANKER_FONT_B64
-    );
-  } catch (error) {
-    logger.warn({ error: error?.message }, 'Carte Ranker impossible, carte de secours utilisée.');
-  }
-
-  if (!createCanvasFn) {
-    return buildFallbackMiniCardPng({
-      username,
-      level,
-      xp,
-      currentLevelXp,
-      nextLevelXp,
-      coins,
-      rankLabel,
-      position,
-      totalUsers,
-      mode
-    });
-  }
-
-  // Format mini-carte compacte (640 x 220)
-  const width = 640;
-  const height = 220;
-  const canvas = createCanvasFn(width, height);
-  const ctx = canvas.getContext('2d');
-
-  const bg = ctx.createLinearGradient(0, 0, width, height);
-  bg.addColorStop(0, '#070b14');
-  bg.addColorStop(0.55, '#151238');
-  bg.addColorStop(1, '#091426');
-  ctx.fillStyle = bg;
-  ctx.fillRect(0, 0, width, height);
-
-  ctx.save();
-  drawRoundRect(ctx, 14, 14, width - 28, height - 28, 18);
-  ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
-  ctx.fill();
-  ctx.lineWidth = 2;
-  ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
-  ctx.stroke();
-  ctx.restore();
-
-  // Mini avatar circulaire à gauche
-  const cx = 96;
-  const cy = 110;
-  const radius = 56;
-
-  ctx.save();
-  ctx.beginPath();
-  ctx.arc(cx, cy, radius + 4, 0, Math.PI * 2);
-  const ringGrad = ctx.createLinearGradient(cx - radius, cy - radius, cx + radius, cy + radius);
-  ringGrad.addColorStop(0, '#38bdf8');
-  ringGrad.addColorStop(1, '#c084fc');
-  ctx.fillStyle = ringGrad;
-  ctx.fill();
-  ctx.restore();
-
-  ctx.save();
-  ctx.beginPath();
-  ctx.arc(cx, cy, radius, 0, Math.PI * 2);
-  ctx.clip();
-
-  let drewAvatar = false;
-  if (avatarBuffer && loadImageFn) {
-    try {
-      const img = await loadImageFn(avatarBuffer);
-      ctx.drawImage(img, cx - radius, cy - radius, radius * 2, radius * 2);
-      drewAvatar = true;
-    } catch {
-      drewAvatar = false;
-    }
-  }
-
-  if (!drewAvatar) {
-    ctx.fillStyle = '#1e293b';
-    ctx.fillRect(cx - radius, cy - radius, radius * 2, radius * 2);
-    ctx.fillStyle = '#f8fafc';
-    ctx.font = 'bold 42px monospace';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(String(username || 'U').charAt(0).toUpperCase(), cx, cy);
-  }
-  ctx.restore();
-
-  // Textes compacts
-  const leftX = 176;
-  const rightEdge = width - 30;
-
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'alphabetic';
-  const cleanName = String(username || 'Utilisateur').slice(0, 16);
-  ctx.font = 'bold 24px monospace';
-  ctx.fillStyle = '#f8fafc';
-  ctx.fillText(cleanName, leftX, 56);
-
-  ctx.font = 'bold 14px monospace';
-  ctx.fillStyle = '#c084fc';
-  const cleanRank = String(rankLabel || 'Novice').replace(/^[^\w\sÀ-ÖØ-öø-ÿ]+\s*/u, '').toUpperCase();
-  ctx.fillText(`${cleanRank} • ${mode.toUpperCase()}`, leftX, 78);
-
-  ctx.textAlign = 'right';
-  ctx.font = 'bold 25px monospace';
-  ctx.fillStyle = '#38bdf8';
-  ctx.fillText(`LVL ${level}`, rightEdge, 56);
-
-  ctx.font = 'bold 14px monospace';
-  ctx.fillStyle = '#94a3b8';
-  const posText = position > 0 ? `#${position}/${Math.max(totalUsers, 1)}` : 'N/C';
-  ctx.fillText(`RANK ${posText}`, rightEdge, 78);
-
-  ctx.textAlign = 'left';
-  ctx.font = 'bold 15px monospace';
-  ctx.fillStyle = '#e2e8f0';
-  ctx.fillText(`XP : ${Number(xp || 0)} / ${Number(nextLevelXp || 100)}`, leftX, 114);
-
-  ctx.textAlign = 'right';
-  ctx.fillStyle = '#fbbf24';
-  ctx.fillText(`COINS : ${Number(coins || 0)}`, rightEdge, 114);
-
-  // Barre de progression
-  const span = Math.max(Number(nextLevelXp || 100) - Number(currentLevelXp || 0), 1);
-  const progressInTier = Math.max(Number(xp || 0) - Number(currentLevelXp || 0), 0);
-  const ratio = Math.min(Math.max(progressInTier / span, 0), 1);
-
-  const barX = leftX;
-  const barY = 132;
-  const barW = rightEdge - leftX;
-  const barH = 20;
-
-  ctx.save();
-  drawRoundRect(ctx, barX, barY, barW, barH, 10);
-  ctx.fillStyle = '#1e293b';
-  ctx.fill();
-  ctx.restore();
-
-  const fillW = Math.max(Math.round(barW * ratio), ratio > 0 ? 20 : 0);
-  if (fillW > 0) {
-    ctx.save();
-    drawRoundRect(ctx, barX, barY, fillW, barH, 10);
-    const barGrad = ctx.createLinearGradient(barX, barY, barX + barW, barY);
-    barGrad.addColorStop(0, '#38bdf8');
-    barGrad.addColorStop(1, '#c084fc');
-    ctx.fillStyle = barGrad;
-    ctx.fill();
-    ctx.restore();
-  }
-
-  ctx.textAlign = 'left';
-  ctx.font = 'bold 13px monospace';
-  ctx.fillStyle = '#64748b';
-  ctx.fillText('SITRI-NEL • MINI-CARTE', leftX, 184);
-
-  return canvas.toBuffer('image/png');
-}
-
-function getLevelFromXp(xp = 0) {
-  const safeXp = Math.max(0, Number(xp) || 0);
-  return Math.floor(Math.sqrt(safeXp / 25)) + 1;
-}
-
-function getXpBoundsForLevel(level = 1) {
-  const lvl = Math.max(1, Number(level) || 1);
-  const currentLevelXp = 25 * ((lvl - 1) ** 2);
-  const nextLevelXp = 25 * (lvl ** 2);
-  return { currentLevelXp, nextLevelXp };
+async function generateProfileVisualCard(data) {
+  const sharpMod = await import('sharp');
+  const sharpFn = sharpMod.default || sharpMod;
+  return renderRankerCard(data, sharpFn, RANKER_FONT_B64);
 }
 
 async function resolveProfileTarget(message, sender) {
@@ -3365,83 +3296,187 @@ async function resolveProfileTarget(message, sender) {
 
 // Transforme la carte PNG en animation MP4 très fluide, sans audio ni texte externe.
 // WhatsApp ne prend pas en charge les calques animés dans une photo statique : MP4 est le format fiable.
-async function animateProfileCardPng(pngBuffer) {
+async function animateProfileCardPng(pngBuffer, data) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sitri-ranker-'));
   const input = path.join(dir, 'card.png');
   const output = path.join(dir, 'card.mp4');
+  const overlayPattern = path.join(dir, 'stats_%03d.png');
   fs.writeFileSync(input, pngBuffer);
   let ffmpegBin = 'ffmpeg';
-  try {
-    const mod = await import('ffmpeg-static');
-    if (mod.default) ffmpegBin = mod.default;
-  } catch {}
 
   try {
-    const filter = [
-      // Très léger mouvement de caméra, lent et continu, sans déformer les textes.
-      'scale=1200:672',
-      "zoompan=z='1.008+0.006*sin(2*PI*on/180)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1200x672:fps=30",
-      // Reflet cyan qui traverse le cadre, avec deux points d'énergie discrets.
-      "drawbox=x='mod(t*230,1500)-150':y=0:w=95:h=672:color=0x38bdf8@0.055:t=fill",
-      "drawbox=x='mod(t*230+650,1500)-150':y=0:w=28:h=672:color=0xc084fc@0.045:t=fill",
-      'format=yuv420p'
-    ].join(',');
+    const ffmpegModule = await import('ffmpeg-static').catch(() => null);
+    if (ffmpegModule?.default) ffmpegBin = ffmpegModule.default;
+
+    const sharpModule = await import('sharp');
+    const sharpFn = sharpModule.default || sharpModule;
+    const fontPath = ensureRankerFont(RANKER_FONT_B64);
+
+    const xp = Math.max(0, Math.floor(Number(data.xp) || 0));
+    const coins = Math.max(0, Math.floor(Number(data.coins) || 0));
+    const level = Math.max(1, Math.floor(Number(data.level) || 1));
+    const position = Math.max(1, Math.floor(Number(data.position) || 1));
+    const totalUsers = Math.max(1, Math.floor(Number(data.totalUsers) || 1));
+    const currentLevelXp = Math.max(0, Number(data.currentLevelXp) || 0);
+    const nextLevelXp = Math.max(currentLevelXp + 1, Number(data.nextLevelXp) || 100);
+    const levelXp = Math.max(1, nextLevelXp - currentLevelXp);
+    const progressXp = Math.min(levelXp, Math.max(0, xp - currentLevelXp));
+    const ratio = Math.min(1, Math.max(0, progressXp / levelXp));
+
+    // Les chiffres sont pré-rendus avec Sharp : aucune dépendance au filtre FFmpeg drawtext.
+    // 85 images à 30 i/s animent les valeurs pendant 2,8 s ; la dernière reste visible ensuite.
+    const frameCount = 85;
+    const renderCounter = async (value, fontSize, color) => {
+      const safe = String(value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+      return sharpFn({
+        text: {
+          text: `<span foreground="${color}">${safe}</span>`,
+          font: `SitriTektur ${fontSize}`,
+          fontfile: fontPath,
+          rgba: true,
+          dpi: 72
+        }
+      }).png().toBuffer({ resolveWithObject: true });
+    };
+
+    for (let frame = 0; frame < frameCount; frame++) {
+      const amount = Math.min(1, frame / (frameCount - 1));
+      const animatedXp = Math.round(xp * amount);
+      const animatedCoins = Math.round(coins * amount);
+      const animatedLevel = Math.round(level * amount);
+      const animatedLevelXp = Math.round(progressXp * amount);
+      const animatedPosition = Math.max(1, Math.round(position * amount));
+
+      const counters = [
+        { value: String(animatedLevel), centerX: 642, y: 414, size: 57, color: '#F8FAFC' },
+        { value: String(animatedXp), centerX: 867, y: 414, size: xp > 999999 ? 35 : xp > 9999 ? 43 : 54, color: '#38BDF8' },
+        { value: String(animatedCoins), centerX: 1096, y: 414, size: coins > 999999 ? 35 : coins > 9999 ? 43 : 54, color: '#FBBF24' },
+        { value: `XP ${animatedLevelXp} / ${levelXp}`, leftX: 542, y: 606, size: 21, color: '#E2E8F0' },
+        { value: `#${animatedPosition} / ${totalUsers}`, leftX: 700, y: 628, size: 28, color: '#C084FC' }
+      ];
+
+      const rendered = await Promise.all(
+        counters.map(item => renderCounter(item.value, item.size, item.color))
+      );
+      const layers = rendered.map(({ data: buffer, info }, index) => {
+        const item = counters[index];
+        const x = item.centerX !== undefined
+          ? Math.round(item.centerX - 530 - info.width / 2)
+          : Math.round(item.leftX - 530);
+        return {
+          input: buffer,
+          left: Math.max(0, x),
+          top: item.y - 350
+        };
+      });
+
+      const framePath = path.join(dir, `stats_${String(frame).padStart(3, '0')}.png`);
+      await sharpFn({
+        create: {
+          width: 700,
+          height: 330,
+          channels: 4,
+          background: { r: 0, g: 0, b: 0, alpha: 0 }
+        }
+      }).composite(layers).png().toFile(framePath);
+    }
+
+    const filters = [
+      // Le masque alpha du flux couleur évolue image par image : la barre se remplit réellement.
+      `[2:v]format=rgba,geq=r=56:g=189:b=248:a='if(lt(X,646*${ratio.toFixed(6)}*min(T/2.8,1)),255,0)'[bar]`,
+      '[0:v][bar]overlay=x=548:y=566:shortest=1[card]',
+      '[1:v]format=rgba[stats]',
+      // La dernière image chiffrée reste affichée après la fin du comptage.
+      '[card][stats]overlay=x=530:y=350:eof_action=repeat:shortest=0[statsCard]',
+      [
+        '[statsCard]scale=1280:720:flags=lanczos',
+        'fade=t=in:st=0:d=0.45',
+        // Reflets lumineux qui traversent le fond à vitesse régulière.
+        "drawbox=x='mod(t*330,1500)-130':y=0:w=82:h=720:color=0x38bdf8@0.055:t=fill",
+        "drawbox=x='mod(t*250+520,1500)-130':y=0:w=30:h=720:color=0xc084fc@0.045:t=fill",
+        // Halo pulsé autour du badge de rang.
+        "drawbox=x='1005-4*sin(2*PI*t/1.35)':y='115-4*sin(2*PI*t/1.35)':w='200+8*sin(2*PI*t/1.35)':h='88+8*sin(2*PI*t/1.35)':color=0xc084fc@0.24:t=4",
+        'format=yuv420p[out]'
+      ].join(',')
+    ].join(';');
+
     await runBinary(ffmpegBin, [
       '-y', '-loop', '1', '-framerate', '30', '-i', input,
-      '-vf', filter, '-t', '6', '-an', '-c:v', 'libx264', '-preset', 'ultrafast',
-      '-crf', '23', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', output
-    ], { timeout: 90000, maxBuffer: 10 * 1024 * 1024 });
-    const result = fs.readFileSync(output);
-    if (!result.length) throw new Error('MP4 vide');
+      '-framerate', '30', '-start_number', '0', '-i', overlayPattern,
+      '-f', 'lavfi', '-i', 'color=c=black:s=646x14:r=30:d=6',
+      '-filter_complex', filters, '-map', '[out]', '-t', '6', '-r', '30', '-an',
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22',
+      '-pix_fmt', 'yuv420p', '-movflags', '+faststart', output
+    ], { timeout: 120000, maxBuffer: 12 * 1024 * 1024 });
+
+    const result = await fs.promises.readFile(output);
+    if (!result.length) throw new Error('Le fichier MP4 généré est vide.');
     return result;
   } finally {
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 }
 
-async function sendVisualStatCard(jid, message, sender, command) {
-  const { targetJid, displayName, avatarBuffer } = await resolveProfileTarget(message, sender);
-  const user = await getUser(targetJid);
-  const xp = Number(user?.xp || 0);
-  const coins = Number(user?.coins || 0);
-  const level = getLevelFromXp(xp);
-  const { currentLevelXp, nextLevelXp } = getXpBoundsForLevel(level);
-  const rankLabel = getRank(xp);
-  const leaderboard = await getLeaderboard(50);
-  const idx = leaderboard.findIndex(item => item.jid === targetJid);
-  const position = idx >= 0 ? idx + 1 : 0;
-
-  const cardBuffer = await generateProfileVisualCard({
-    username: displayName,
-    avatarBuffer,
-    level,
-    xp,
-    currentLevelXp,
-    nextLevelXp,
-    coins,
-    rankLabel,
-    position,
-    totalUsers: leaderboard.length,
-    mode: command === 'xp' ? 'xp' : command === 'rank' ? 'rank' : 'profil'
+async function getGlobalRankPosition(jid, xp, coins) {
+  const result = await db.execute({
+    sql: `SELECT
+            (SELECT COUNT(*) FROM users
+              WHERE xp > ?
+                 OR (xp = ? AND coins > ?)
+                 OR (xp = ? AND coins = ? AND jid < ?)) + 1 AS position,
+            (SELECT COUNT(*) FROM users) AS totalUsers`,
+    args: [xp, xp, coins, xp, coins, jid]
   });
+  const row = result.rows?.[0] || {};
+  return {
+    position: Math.max(1, Number(row.position) || 1),
+    totalUsers: Math.max(1, Number(row.totalUsers) || 1)
+  };
+}
 
-  if (cardBuffer) {
+async function sendVisualStatCard(jid, message, sender, command) {
+  try {
+    const { targetJid, displayName, avatarBuffer } = await resolveProfileTarget(message, sender);
+    const user = await getUser(targetJid);
+    const xp = Number(user?.xp || 0);
+    const coins = Number(user?.coins || 0);
+    const level = getLevelFromXp(xp);
+    const { currentLevelXp, nextLevelXp } = getXpBoundsForLevel(level);
+    const rankLabel = getRank(xp);
+    const { position, totalUsers } = await getGlobalRankPosition(targetJid, xp, coins);
+    const country = countryFromJid(targetJid);
+
+    const cardData = {
+      username: displayName,
+      avatarBuffer,
+      level,
+      xp,
+      currentLevelXp,
+      nextLevelXp,
+      coins,
+      rankLabel,
+      position,
+      totalUsers,
+      country,
+      mode: command === 'rank' ? 'rank' : command === 'xp' ? 'xp' : 'profil'
+    };
+
+    const cardBuffer = await generateProfileVisualCard(cardData);
+    const animatedBuffer = await animateProfileCardPng(cardBuffer, cardData);
+    await sock.sendMessage(
+      jid,
+      { video: animatedBuffer, mimetype: 'video/mp4', fileName: 'Sitri-Nel-Card.mp4', gifPlayback: false },
+      { quoted: message }
+    );
+  } catch (error) {
+    logger.error({ error: error?.message, stack: error?.stack }, 'Génération/envoi de la carte animée impossible.');
     try {
-      const animatedBuffer = await animateProfileCardPng(cardBuffer);
-      await sock.sendMessage(
-        jid,
-        { video: animatedBuffer, mimetype: 'video/mp4', fileName: 'Sitri-Nel-Card.mp4', gifPlayback: false },
-        { quoted: message }
-      );
-      return;
-    } catch (error) {
-      logger.warn({ error: error?.message }, 'Animation de la carte indisponible ; envoi de la carte fixe.');
-      await sock.sendMessage(jid, { image: cardBuffer, mimetype: 'image/png' }, { quoted: message });
-      return;
-    }
+      await sendReply(jid, '⚠️ Je n’ai pas réussi à générer la carte pour le moment. Réessaie dans un instant.', message);
+    } catch {}
   }
-  // Aucun texte de remplacement : la commande reste visuelle uniquement.
-  logger.error('Impossible de générer la carte de profil.');
 }
 
 // ------------------------------------------------------------
