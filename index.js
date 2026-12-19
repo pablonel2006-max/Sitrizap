@@ -3319,147 +3319,6 @@ async function generateProfileVisualCard({
   return canvas.toBuffer('image/png');
 }
 
-
-function escapeSvgText(value = '') {
-  return String(value ?? '').replace(/[&<>"']/g, ch => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;'
-  })[ch]);
-}
-
-// Carte vidéo verticale : animation courte, personnalisée avec les vraies données du joueur.
-async function generateProfileVisualVideo(data = {}) {
-  const sharpMod = await import('sharp');
-  const sharpFn = sharpMod.default || sharpMod;
-  const { spawn } = await import('node:child_process');
-  const fsp = fs.promises;
-  const width = 720;
-  const height = 1280;
-  const fps = 12;
-  const frameCount = 48;
-  const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'sitri-rank-video-'));
-  const outputPath = path.join(tempDir, 'sitri-profile.mp4');
-
-  const username = escapeSvgText(String(data.username || 'Utilisateur').slice(0, 24));
-  const rank = escapeSvgText(String(data.rankLabel || 'Novice').replace(/^[^\w\sÀ-ÖØ-öø-ÿ]+\s*/u, '').slice(0, 22));
-  const level = Math.max(1, Number(data.level) || 1);
-  const xp = Math.max(0, Number(data.xp) || 0);
-  const coins = Math.max(0, Number(data.coins) || 0);
-  const position = Math.max(0, Number(data.position) || 0);
-  const totalUsers = Math.max(0, Number(data.totalUsers) || 0);
-  const currentLevelXp = Math.max(0, Number(data.currentLevelXp) || 0);
-  const nextLevelXp = Math.max(currentLevelXp + 1, Number(data.nextLevelXp) || 100);
-  const progress = Math.max(0, Math.min(1, (xp - currentLevelXp) / (nextLevelXp - currentLevelXp)));
-  const mode = escapeSvgText(String(data.mode || 'PROFIL').toUpperCase());
-
-  let avatarHref = '';
-  if (Buffer.isBuffer(data.avatarBuffer) && data.avatarBuffer.length) {
-    try {
-      const avatarPng = await sharpFn(data.avatarBuffer)
-        .rotate().resize(240, 240, { fit: 'cover', position: 'centre' }).png().toBuffer();
-      avatarHref = `data:image/png;base64,${avatarPng.toString('base64')}`;
-    } catch {}
-  }
-
-  const escapeShellless = (code, args) => new Promise((resolve, reject) => {
-    const proc = spawn(code, args, { stdio: ['ignore', 'ignore', 'pipe'] });
-    let stderr = '';
-    proc.stderr.on('data', chunk => { stderr = (stderr + chunk.toString()).slice(-5000); });
-    const timer = setTimeout(() => proc.kill('SIGKILL'), 45000);
-    proc.on('error', error => { clearTimeout(timer); reject(error); });
-    proc.on('close', status => {
-      clearTimeout(timer);
-      if (status === 0) resolve();
-      else reject(new Error(`FFmpeg exit ${status}: ${stderr.slice(-1200)}`));
-    });
-  });
-
-  try {
-    for (let i = 0; i < frameCount; i++) {
-      const t = i / (frameCount - 1);
-      const eased = 1 - Math.pow(1 - t, 3);
-      const barWidth = Math.round(520 * progress * eased);
-      const sweepX = -160 + (width + 320) * t;
-      const pulse = 0.35 + 0.25 * Math.sin((i / frameCount) * Math.PI * 4);
-      const particles = Array.from({ length: 22 }, (_, n) => {
-        const angle = (n * 2.399963) + t * Math.PI * 2;
-        const radius = 250 + (n % 5) * 54;
-        const x = 360 + Math.cos(angle) * radius;
-        const y = 540 + Math.sin(angle) * radius * 0.78;
-        const r = 2 + (n % 3);
-        return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${r}" fill="#7dd3fc" opacity="${(0.22 + 0.35 * (0.5 + 0.5 * Math.sin(angle))).toFixed(2)}"/>`;
-      }).join('');
-      const avatar = avatarHref
-        ? `<image href="${avatarHref}" x="250" y="210" width="220" height="220" preserveAspectRatio="xMidYMid slice" clip-path="url(#avatarClip)"/>`
-        : `<circle cx="360" cy="320" r="106" fill="#172554"/><text x="360" y="350" text-anchor="middle" fill="#e0f2fe" font-size="94" font-weight="700">${escapeSvgText(username.slice(0, 1).toUpperCase())}</text>`;
-      const svg = `
-      <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
-        <defs>
-          <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#050816"/><stop offset="0.52" stop-color="#11153a"/><stop offset="1" stop-color="#071b2f"/></linearGradient>
-          <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0"><stop stop-color="#22d3ee"/><stop offset="0.5" stop-color="#818cf8"/><stop offset="1" stop-color="#e879f9"/></linearGradient>
-          <radialGradient id="glow"><stop stop-color="#38bdf8" stop-opacity=".3"/><stop offset="1" stop-color="#38bdf8" stop-opacity="0"/></radialGradient>
-          <clipPath id="avatarClip"><circle cx="360" cy="320" r="106"/></clipPath>
-          <filter id="soft"><feGaussianBlur stdDeviation="24"/></filter>
-        </defs>
-        <rect width="720" height="1280" fill="url(#bg)"/>
-        <circle cx="360" cy="360" r="360" fill="url(#glow)"/>
-        <circle cx="360" cy="320" r="151" fill="none" stroke="#38bdf8" stroke-width="3" opacity="${(0.5 + pulse).toFixed(2)}"/>
-        <circle cx="360" cy="320" r="170" fill="none" stroke="#a78bfa" stroke-width="2" stroke-dasharray="18 22" transform="rotate(${Math.round(t*360)} 360 320)" opacity=".8"/>
-        ${particles}
-        <rect x="42" y="48" width="636" height="1184" rx="42" fill="#0b1228" fill-opacity=".82" stroke="#67e8f9" stroke-opacity=".45" stroke-width="2"/>
-        <text x="360" y="116" text-anchor="middle" fill="#67e8f9" font-size="25" letter-spacing="8" font-family="Arial,sans-serif">SITRI-NEL</text>
-        <text x="360" y="164" text-anchor="middle" fill="#f8fafc" font-size="30" font-weight="700" letter-spacing="4" font-family="Arial,sans-serif">${mode} • PLAYER CARD</text>
-        ${avatar}
-        <text x="360" y="505" text-anchor="middle" fill="#f8fafc" font-size="45" font-weight="700" font-family="Arial,sans-serif">${username}</text>
-        <rect x="185" y="540" width="350" height="62" rx="31" fill="#172554" stroke="url(#accent)" stroke-width="2"/>
-        <text x="360" y="580" text-anchor="middle" fill="#e9d5ff" font-size="26" font-weight="700" font-family="Arial,sans-serif">${rank}</text>
-        <text x="360" y="700" text-anchor="middle" fill="#94a3b8" font-size="22" letter-spacing="4" font-family="Arial,sans-serif">NIVEAU</text>
-        <text x="360" y="790" text-anchor="middle" fill="#ffffff" font-size="88" font-weight="800" font-family="Arial,sans-serif">${level}</text>
-        <line x1="130" y1="835" x2="590" y2="835" stroke="#334155" stroke-width="2"/>
-        <text x="140" y="900" fill="#a5f3fc" font-size="25" font-family="Arial,sans-serif">XP</text>
-        <text x="580" y="900" text-anchor="end" fill="#f8fafc" font-size="25" font-weight="700" font-family="Arial,sans-serif">${xp.toLocaleString('fr-FR')} / ${nextLevelXp.toLocaleString('fr-FR')}</text>
-        <rect x="100" y="930" width="520" height="25" rx="13" fill="#1e293b"/>
-        <rect x="100" y="930" width="${barWidth}" height="25" rx="13" fill="url(#accent)"/>
-        <rect x="${sweepX.toFixed(1)}" y="180" width="115" height="870" fill="#ffffff" opacity=".075" transform="skewX(-18)"/>
-        <text x="140" y="1040" fill="#cbd5e1" font-size="24" font-family="Arial,sans-serif">COINS</text>
-        <text x="580" y="1040" text-anchor="end" fill="#fbbf24" font-size="28" font-weight="700" font-family="Arial,sans-serif">${coins.toLocaleString('fr-FR')}</text>
-        <text x="140" y="1110" fill="#cbd5e1" font-size="24" font-family="Arial,sans-serif">CLASSEMENT</text>
-        <text x="580" y="1110" text-anchor="end" fill="#c4b5fd" font-size="28" font-weight="700" font-family="Arial,sans-serif">${position > 0 ? `#${position}/${totalUsers || '?'}` : 'NON CLASSÉ'}</text>
-        <text x="360" y="1180" text-anchor="middle" fill="#64748b" font-size="18" letter-spacing="4" font-family="Arial,sans-serif">KAY≈DEN • DIGITAL ID</text>
-      </svg>`;
-      const framePath = path.join(tempDir, `frame-${String(i).padStart(3, '0')}.png`);
-      await sharpFn(Buffer.from(svg)).png().toFile(framePath);
-    }
-
-    let ffmpegPath = 'ffmpeg';
-    try {
-      const ffmpegMod = await import('ffmpeg-static');
-      ffmpegPath = ffmpegMod.default || ffmpegMod || 'ffmpeg';
-    } catch {}
-    const ffmpegArgs = [
-      '-y', '-hide_banner', '-loglevel', 'error', '-framerate', String(fps),
-      '-i', path.join(tempDir, 'frame-%03d.png'), '-c:v', 'libx264', '-preset', 'ultrafast',
-      '-crf', '28', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', outputPath
-    ];
-    try {
-      await escapeShellless(ffmpegPath, ffmpegArgs);
-    } catch (firstError) {
-      // Repli compatible si l'encodeur H.264 n'est pas disponible.
-      const fallbackArgs = [
-        '-y', '-hide_banner', '-loglevel', 'error', '-framerate', String(fps),
-        '-i', path.join(tempDir, 'frame-%03d.png'), '-c:v', 'mpeg4', '-q:v', '5',
-        '-pix_fmt', 'yuv420p', '-movflags', '+faststart', outputPath
-      ];
-      await escapeShellless(ffmpegPath, fallbackArgs).catch(() => { throw firstError; });
-    }
-
-    const video = await fsp.readFile(outputPath);
-    if (!video.length) throw new Error('FFmpeg a produit une vidéo vide.');
-    return video;
-  } finally {
-    await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => {});
-  }
-}
-
 function getLevelFromXp(xp = 0) {
   const safeXp = Math.max(0, Number(xp) || 0);
   return Math.floor(Math.sqrt(safeXp / 25)) + 1;
@@ -3504,6 +3363,42 @@ async function resolveProfileTarget(message, sender) {
   return { targetJid, displayName, avatarBuffer };
 }
 
+// Transforme la carte PNG en animation MP4 très fluide, sans audio ni texte externe.
+// WhatsApp ne prend pas en charge les calques animés dans une photo statique : MP4 est le format fiable.
+async function animateProfileCardPng(pngBuffer) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sitri-ranker-'));
+  const input = path.join(dir, 'card.png');
+  const output = path.join(dir, 'card.mp4');
+  fs.writeFileSync(input, pngBuffer);
+  let ffmpegBin = 'ffmpeg';
+  try {
+    const mod = await import('ffmpeg-static');
+    if (mod.default) ffmpegBin = mod.default;
+  } catch {}
+
+  try {
+    const filter = [
+      // Très léger mouvement de caméra, lent et continu, sans déformer les textes.
+      'scale=1200:672',
+      "zoompan=z='1.008+0.006*sin(2*PI*on/180)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1200x672:fps=30",
+      // Reflet cyan qui traverse le cadre, avec deux points d'énergie discrets.
+      "drawbox=x='mod(t*230,1500)-150':y=0:w=95:h=672:color=0x38bdf8@0.055:t=fill",
+      "drawbox=x='mod(t*230+650,1500)-150':y=0:w=28:h=672:color=0xc084fc@0.045:t=fill",
+      'format=yuv420p'
+    ].join(',');
+    await runBinary(ffmpegBin, [
+      '-y', '-loop', '1', '-framerate', '30', '-i', input,
+      '-vf', filter, '-t', '6', '-an', '-c:v', 'libx264', '-preset', 'ultrafast',
+      '-crf', '23', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', output
+    ], { timeout: 90000, maxBuffer: 10 * 1024 * 1024 });
+    const result = fs.readFileSync(output);
+    if (!result.length) throw new Error('MP4 vide');
+    return result;
+  } finally {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+}
+
 async function sendVisualStatCard(jid, message, sender, command) {
   const { targetJid, displayName, avatarBuffer } = await resolveProfileTarget(message, sender);
   const user = await getUser(targetJid);
@@ -3515,45 +3410,38 @@ async function sendVisualStatCard(jid, message, sender, command) {
   const leaderboard = await getLeaderboard(50);
   const idx = leaderboard.findIndex(item => item.jid === targetJid);
   const position = idx >= 0 ? idx + 1 : 0;
-  const mode = command === 'xp' ? 'xp' : command === 'rank' ? 'rank' : 'profil';
 
-  const cardData = {
-    username: displayName, avatarBuffer, level, xp, currentLevelXp, nextLevelXp,
-    coins, rankLabel, position, totalUsers: leaderboard.length, mode
-  };
-  const nextRank = getNextRank(xp);
-  const caption =
-    `╭━━〔 🎬 𝗖𝗔𝗥𝗧𝗘 𝗩𝗜𝗗𝗘́𝗢 〕━━╮\n\n` +
-    `👤 𝗝𝗼𝘂𝗲𝘂𝗿 : ${displayName}\n` +
-    `⚡ 𝗡𝗶𝘃𝗲𝗮𝘂 : ${level} (${rankLabel})\n` +
-    `⭐ 𝗫𝗣 : ${xp} / ${nextLevelXp}\n` +
-    `💰 𝗖𝗼𝗶𝗻𝘀 : ${coins}\n` +
-    `🏆 𝗥𝗮𝗻𝗴 : ${position > 0 ? `#${position}/${leaderboard.length}` : 'Non classé'}\n` +
-    (nextRank ? `📈 𝗣𝗿𝗼𝗰𝗵𝗮𝗶𝗻 𝗽𝗮𝗹𝗶𝗲𝗿 : ${nextRank.name} (${nextRank.xp - xp} XP)\n` : '') +
-    `\n╰━━━━━━━━━━━━━━━━━━━━━━╯\n\n${SIGNATURE}`;
+  const cardBuffer = await generateProfileVisualCard({
+    username: displayName,
+    avatarBuffer,
+    level,
+    xp,
+    currentLevelXp,
+    nextLevelXp,
+    coins,
+    rankLabel,
+    position,
+    totalUsers: leaderboard.length,
+    mode: command === 'xp' ? 'xp' : command === 'rank' ? 'rank' : 'profil'
+  });
 
-  try {
-    const videoBuffer = await generateProfileVisualVideo(cardData);
-    await sock.sendMessage(jid, {
-      video: videoBuffer,
-      mimetype: 'video/mp4',
-      caption,
-    }, { quoted: message });
-    return;
-  } catch (error) {
-    logger.warn({ error: error?.message }, 'Carte vidéo Ranker indisponible ; envoi de la carte image en secours.');
-  }
-
-  try {
-    const cardBuffer = await generateProfileVisualCard(cardData);
-    if (cardBuffer) {
-      await sock.sendMessage(jid, { image: cardBuffer, mimetype: 'image/png', caption }, { quoted: message });
+  if (cardBuffer) {
+    try {
+      const animatedBuffer = await animateProfileCardPng(cardBuffer);
+      await sock.sendMessage(
+        jid,
+        { video: animatedBuffer, mimetype: 'video/mp4', fileName: 'Sitri-Nel-Card.mp4', gifPlayback: false },
+        { quoted: message }
+      );
+      return;
+    } catch (error) {
+      logger.warn({ error: error?.message }, 'Animation de la carte indisponible ; envoi de la carte fixe.');
+      await sock.sendMessage(jid, { image: cardBuffer, mimetype: 'image/png' }, { quoted: message });
       return;
     }
-  } catch (error) {
-    logger.warn({ error: error?.message }, 'Carte image Ranker indisponible.');
   }
-  await sendReply(jid, caption, message);
+  // Aucun texte de remplacement : la commande reste visuelle uniquement.
+  logger.error('Impossible de générer la carte de profil.');
 }
 
 // ------------------------------------------------------------
@@ -6218,7 +6106,7 @@ async function searchTraceMoe(imageBuffer, mime = 'image/jpeg') {
 
 // SauceNAO : manga, manhwa, illustrations, animé (clé gratuite sur saucenao.com -> SAUCENAO_KEY)
 async function searchSauceNao(imageBuffer, mime = 'image/jpeg') {
-  const key = cleanEnv(process.env.SAUCENAO_KEY);
+  const key = cleanEnv(process.env.SAUCENAO_KEY || process.env.SAUCENAO_API_KEY);
   if (!key) return null;
 
   const form = new FormData();
@@ -6233,7 +6121,11 @@ async function searchSauceNao(imageBuffer, mime = 'image/jpeg') {
     body: form,
     signal: AbortSignal.timeout(25000)
   });
-  if (!res.ok) throw new Error(`SauceNAO ${res.status}`);
+  if (!res.ok) {
+    let detail = '';
+    try { detail = (await res.text()).replace(/\s+/g, ' ').slice(0, 180); } catch {}
+    throw new Error(`SauceNAO ${res.status}${detail ? `: ${detail}` : ''}`);
+  }
 
   const data = await res.json();
   return (data?.results || [])
@@ -6573,7 +6465,7 @@ async function handleSourceCommand(jid, message, sender) {
 
   const lens = await inferWorkFromLens(lensMatches).catch(e => warn('analyse Lens', e));
 
-  const noEngineKeys = !cleanEnv(process.env.SAUCENAO_KEY) && !CONFIG.serpApiKey;
+  const noEngineKeys = !cleanEnv(process.env.SAUCENAO_KEY || process.env.SAUCENAO_API_KEY) && !CONFIG.serpApiKey;
   const hint =
     noEngineKeys && isOwnerMessage(message)
       ? 'ℹ️ Pour une vraie recherche type Google Lens, ajoute SAUCENAO_KEY (gratuit sur saucenao.com) et SERPAPI_KEY (serpapi.com) dans tes variables.'
@@ -6585,7 +6477,6 @@ async function handleSourceCommand(jid, message, sender) {
 
 // --- Xstock : stock de questions (jamais posées / total) pour chaque catégorie et niveau
 async function handleStockCommand(jid, message) {
-  const reserveReady = quizReserveInitPromise ? await quizReserveInitPromise.catch(() => false) : true;
   const lines = ['📦 *Stock de questions* (jamais posées / total)', ''];
 
   for (const category of ['multivers', 'cg']) {
@@ -6594,21 +6485,15 @@ async function handleStockCommand(jid, message) {
 
     for (const [level, label] of [['facile', 'facile'], ['moyen', 'moyen'], ['eleve', 'difficile']]) {
       const texts = bankQuestionTexts(category, level);
-      if (!quizAiDisabled() && reserveReady) {
+      if (!quizAiDisabled()) {
         for (const row of await quizReserveRows(category, level)) {
           try {
             texts.push(String(JSON.parse(String(row.payload)).question || ''));
           } catch {}
         }
       }
-      const unique = new Map();
-      for (const text of texts) {
-        const key = normalizeLoose(text);
-        if (key && !unique.has(key)) unique.set(key, text);
-      }
-      const fresh = [...unique.values()].filter(text => !history.keys.has(`q:${normalizeLoose(text)}`)).length;
-      const status = fresh >= QUIZ_MIN_FRESH_PER_LEVEL ? '✅' : '⏳';
-      parts.push(`${label} ${status} ${fresh}/${unique.size}`);
+      const fresh = texts.filter(t => !history.keys.has(`q:${normalizeLoose(t)}`)).length;
+      parts.push(`${label} ${fresh}/${texts.length}`);
     }
     lines.push(`${category === 'multivers' ? '🌌 Multivers' : '🧠 Culture générale'} : ${parts.join(' • ')}`);
   }
@@ -6617,7 +6502,7 @@ async function handleStockCommand(jid, message) {
     '',
     quizAiDisabled()
       ? '⚠️ Questions IA désactivées : seule la banque est utilisée.'
-      : `🤖 Génération IA active (minimum : ${QUIZ_MIN_FRESH_PER_LEVEL}, cible : ${QUIZ_FRESH_TARGET} questions neuves vérifiées par niveau ; ${QUIZ_RESERVE_DAILY_BATCHES} lots/jour au maximum).`
+      : `🤖 Génération IA active (objectif : ${QUIZ_FRESH_TARGET} questions neuves par niveau, ${QUIZ_RESERVE_DAILY_BATCHES} lots par jour au maximum).`
   );
   await sendReply(jid, lines.join('\n'), message);
 }
@@ -6713,7 +6598,7 @@ async function handleDiagCommand(jid, message) {
     lines.push(`❌ trace.moe : ${describeApiError(error)}`);
   }
 
-  lines.push(cleanEnv(process.env.SAUCENAO_KEY) ? '✅ SauceNAO : clé présente' : '➖ SauceNAO : pas de clé (facultatif)');
+  lines.push(cleanEnv(process.env.SAUCENAO_KEY || process.env.SAUCENAO_API_KEY) ? '✅ SauceNAO : clé présente' : '➖ SauceNAO : pas de clé (facultatif)');
 
   // Voix
   let edge = 'installé';
@@ -7142,7 +7027,7 @@ async function handleLensCommand(jid, message, sender, args = '', bare = false) 
   const engines = used.length ? `Moteurs : ${used.join(', ')}` : 'Aucun moteur n’a répondu';
 
   const tips = [];
-  if (!cleanEnv(process.env.SAUCENAO_KEY)) tips.push('SAUCENAO_KEY (gratuit, saucenao.com : manga, manhwa, illustrations)');
+  if (!cleanEnv(process.env.SAUCENAO_KEY || process.env.SAUCENAO_API_KEY)) tips.push('SAUCENAO_KEY (gratuit, saucenao.com : manga, manhwa, illustrations)');
   if (!CONFIG.serperKey) tips.push('SERPER_API_KEY (serper.dev, 2 500 requêtes gratuites : secours de Google Lens)');
   if (!CONFIG.openrouterKey) tips.push('OPENROUTER_API_KEY (openrouter.ai : modèles gratuits avec vision)');
   if (!CONFIG.geminiKey) tips.push('GEMINI_API_KEY');
@@ -9514,17 +9399,14 @@ function bankQuestionTexts(category, level) {
 async function prepareBankQuizQuestions(session, notify = null) {
   const category = session.category;
   const level = session.level || 'moyen';
-  const requestedTotal = Math.max(1, Number(session.total) || 10);
   const bank = (category === 'multivers' ? QUIZ_BANK_MULTIVERS : QUIZ_BANK_CG)[level] || [];
-
-  // Attendre que le changement de version de réserve soit terminé avant de lire Turso.
-  const reserveReady = quizReserveInitPromise ? await quizReserveInitPromise.catch(() => false) : true;
   const history = await loadQuizHistory(category);
+
   markQuizReserveDemand(category, level).catch(() => {});
 
   const fromBank = bank.map(row => buildBankQuestion(category, row));
   const fromReserve = [];
-  if (!quizAiDisabled() && reserveReady) {
+  if (!quizAiDisabled()) {
     for (const row of await quizReserveRows(category, level)) {
       try {
         const q = JSON.parse(String(row.payload));
@@ -9536,64 +9418,68 @@ async function prepareBankQuizQuestions(session, notify = null) {
   const keyOf = q => `q:${normalizeLoose(q.question)}`;
   const isFresh = q => !history.keys.has(keyOf(q));
   const askedAt = q => history.times?.get(keyOf(q)) || 0;
+
+  // Dernière fois qu'un univers a été interrogé : les univers jamais ou le moins récemment utilisés passent d'abord
   const universeLast = new Map();
   for (const q of [...fromBank, ...fromReserve]) {
-    const stamp = askedAt(q);
-    const universe = normalizeLoose(q.univers || '');
-    if (universe && stamp > (universeLast.get(universe) || 0)) universeLast.set(universe, stamp);
+    const t = askedAt(q);
+    const u = normalizeLoose(q.univers || '');
+    if (u && t > (universeLast.get(u) || 0)) universeLast.set(u, t);
   }
-  const byUniverseRotation = list => shuffleInPlace([...list]).sort((a, b) =>
-    (universeLast.get(normalizeLoose(a.univers || '')) || 0) -
-    (universeLast.get(normalizeLoose(b.univers || '')) || 0)
-  );
+  const byUniverseRotation = list =>
+    shuffleInPlace([...list]).sort(
+      (a, b) => (universeLast.get(normalizeLoose(a.univers || '')) || 0) - (universeLast.get(normalizeLoose(b.univers || '')) || 0)
+    );
 
-  const picked = [];
-  const usedQuestions = new Set();
-  const usedAnswers = new Set();
-  const usedUnivers = new Set();
-  const addCandidates = candidates => {
+  // Ne jamais remettre une question déjà posée dans la sélection normale.
+  // L'historique est persistant dans Turso : les questions épuisées sont remplacées
+  // par une génération IA plutôt que recyclées en boucle.
+  const build = extra => [
+    ...extra.filter(isFresh),
+    ...byUniverseRotation([...fromBank, ...fromReserve].filter(isFresh))
+  ];
+
+  const pick = candidates => {
+    const picked = [];
+    const usedUnivers = new Set();
+    const usedAnswers = new Set();
+    const usedQuestions = new Set();
+
     for (const q of candidates) {
-      if (picked.length >= requestedTotal) break;
-      if (!q?.question || !q?.answer || !isFresh(q)) continue;
-      const questionKey = normalizeLoose(q.question);
+      if (picked.length >= session.total) break;
+      const topic = normalizeLoose(q.univers || '');
       const answerKey = normalizeLoose(q.answer);
-      const universeKey = normalizeLoose(q.univers || '');
-      if (usedQuestions.has(questionKey) || usedAnswers.has(answerKey)) continue;
-      if (category === 'multivers' && (!universeKey || usedUnivers.has(universeKey))) continue;
-      usedQuestions.add(questionKey);
+      const questionKey = normalizeLoose(q.question);
+      if (category === 'multivers' && topic && usedUnivers.has(topic)) continue;
+      if (usedAnswers.has(answerKey) || usedQuestions.has(questionKey)) continue;
+      usedUnivers.add(topic);
       usedAnswers.add(answerKey);
-      if (universeKey) usedUnivers.add(universeKey);
+      usedQuestions.add(questionKey);
       picked.push(q);
     }
+    return picked;
   };
 
-  addCandidates(byUniverseRotation([...fromBank, ...fromReserve]));
+  let picked = pick(build([]));
+  const freshCount = picked.filter(isFresh).length;
 
-  // Si le stock est insuffisant, plusieurs lots sont générés. Chaque lot exclut les
-  // questions et univers déjà sélectionnés, et toutes les questions passent la double validation.
-  let rounds = 0;
-  const maxRounds = category === 'multivers' ? 4 : 3;
-  while (picked.length < requestedTotal && !quizAiDisabled() && rounds < maxRounds) {
-    rounds++;
-    const missing = requestedTotal - picked.length;
+  if (freshCount < session.total && !quizAiDisabled()) {
+    const missing = session.total - freshCount;
     if (notify) {
-      await notify(`⏳ Je complète le quiz : ${picked.length}/${requestedTotal} validées, il m'en manque ${missing}...`);
+      await notify(`⏳ Je prépare ${missing} question${missing > 1 ? 's' : ''} inédite${missing > 1 ? 's' : ''}, un instant...`);
     }
 
     quizLiveGenerations++;
     try {
       const live = await generateTextQuizQuestions(category, missing, level, null, {
         budgetMs: 45000,
-        exclude: [...fromBank, ...fromReserve, ...picked].map(q => q.question),
-        excludeUnivers: [...usedUnivers]
+        exclude: [...fromBank, ...fromReserve].map(q => q.question)
       });
-      addCandidates(live);
-      if (!live.length) break;
+      if (live.length) picked = pick(build(live));
     } catch (error) {
       logger.warn({ error: error?.message }, 'Quiz : génération en direct impossible ; les questions déjà posées restent exclues.');
-      break;
     } finally {
-      quizLiveGenerations = Math.max(0, quizLiveGenerations - 1);
+      quizLiveGenerations--;
     }
   }
 
@@ -9784,7 +9670,7 @@ Réponds en JSON : {"items":[{"n":1,"same":true,"ok":true,${multivers ? '"univer
     const ok = v.ok === true;
     const universeOk = !multivers || v.univers_ok === true;
     const d = Number(v.difficulte);
-    const levelOk = Number.isFinite(d) && d >= band[0] && d <= band[1];
+    const levelOk = Number.isFinite(d) ? d >= band[0] && d <= band[1] : level !== 'eleve';
     return agrees && ok && universeOk && levelOk;
   });
 }
@@ -9792,7 +9678,7 @@ Réponds en JSON : {"items":[{"n":1,"same":true,"ok":true,${multivers ? '"univer
 async function generateTextQuizQuestions(category, total, level = 'moyen', onProgress = null, opts = {}) {
   const questions = [];
   const usedAnswers = new Set();
-  const usedUnivers = [...(opts.excludeUnivers || [])].filter(Boolean);
+  const usedUnivers = [];
   const history = await loadQuizHistory(category);
   const excludeKeys = new Set((opts.exclude || []).map(q => normalizeLoose(q)));
 
@@ -9829,7 +9715,7 @@ TYPES : exactement ${nExplication} question(s) de type "explication" (« Pourquo
 Génère exactement ${need} questions de quiz de niveau ${quizLevelInstruction('multivers', level)}
 
 UNIVERS : choisis ${need} univers DIFFÉRENTS (une seule question par univers) parmi : ${shuffleInPlace([...QUIZ_MULTIVERS_UNIVERSES]).slice(0, Math.max(need * 3, 24)).join(', ')}.
-Évite ces univers déjà utilisés ici : ${usedUnivers.slice(-40).join(', ') || 'aucun'}. Ne reprends aucun univers de cette liste.
+Évite ces univers déjà utilisés ici : ${usedUnivers.slice(-20).join(', ') || 'aucun'}.
 ${typeSpec}
 QUALITÉ — chaque question doit :
 - être claire, complète, grammaticalement correcte et naturelle, comme un fan qui lance un quiz à ses amis ;
@@ -9887,7 +9773,6 @@ Réponds en JSON : {"questions":[{${schema},"person":false}]}`;
           univers = String(item?.univers || '').trim();
           if (!univers) continue;
           const topic = normalizeLoose(univers);
-          if (usedUnivers.some(existing => normalizeLoose(existing) === topic)) continue;
           if (batch.some(q => normalizeLoose(q.univers) === topic)) continue;
         }
 
@@ -9947,18 +9832,16 @@ Réponds en JSON : {"questions":[{${schema},"person":false}]}`;
 
 const QUIZ_RESERVE_TARGET = 150;
 const QUIZ_RESERVE_BATCH = 10;
-const QUIZ_MIN_FRESH_PER_LEVEL = 100;
-const QUIZ_FRESH_TARGET = 120; // réserve cible : 120 questions vérifiées, minimum exigé : 100, par catégorie et niveau
+const QUIZ_FRESH_TARGET = 120; // questions neuves visées par catégorie et niveau
 const QUIZ_RESERVE_MAX_ROWS = 400;
 const QUIZ_RESERVE_DAILY_BATCHES = 50; // plafond par jour pour ménager les quotas des IA
-const QUIZ_RESERVE_VERSION = 'v6';
+const QUIZ_RESERVE_VERSION = 'v5';
 let quizReserveDay = '';
 let quizReserveDayCount = 0;
 const quizReserveDemand = new Set();
 let quizLiveGenerations = 0;
 let quizReserveBusy = false;
 let quizReserveWorkerStarted = false;
-let quizReserveInitPromise = Promise.resolve();
 let quizReserveFailStreak = 0;
 
 // QUIZ_AI=0 désactive les questions IA (seule la banque est utilisée). Il faut GEMINI_API_KEY ou GROQ_API_KEY.
@@ -10030,15 +9913,9 @@ async function refillQuizReserveOnce() {
           } catch {}
         }
         const bankTexts = bankQuestionTexts(category, level);
-        const uniqueQuestions = new Map();
-        for (const question of [...bankTexts, ...parsed.map(p => p.question)]) {
-          const key = normalizeLoose(question);
-          if (key && !uniqueQuestions.has(key)) uniqueQuestions.set(key, String(question));
-        }
-        const fresh = [...uniqueQuestions.values()].filter(question => !history.keys.has(`q:${normalizeLoose(question)}`)).length;
-        if (fresh < Math.max(QUIZ_MIN_FRESH_PER_LEVEL, QUIZ_FRESH_TARGET) && (!best || fresh < best.fresh)) {
-          best = { category, level, fresh, parsed, bankTexts };
-        }
+        const isNew = text => !history.keys.has(`q:${normalizeLoose(text)}`);
+        const fresh = parsed.filter(p => isNew(p.question)).length + bankTexts.filter(isNew).length;
+        if (fresh < QUIZ_FRESH_TARGET && (!best || fresh < best.fresh)) best = { category, level, fresh, parsed, bankTexts };
       }
     }
     if (!best) return 'full';
@@ -10081,8 +9958,8 @@ function startQuizReserveWorker() {
   if (quizReserveWorkerStarted) return;
   quizReserveWorkerStarted = true;
 
-  // Les anciennes questions sont purgées et la version inscrite avant toute lecture du stock.
-  quizReserveInitPromise = (async () => {
+  // Les anciennes questions (versions précédentes, qualité insuffisante) sont supprimées une seule fois
+  (async () => {
     try {
       const res = await executeDbWithRetry({
         sql: "SELECT value FROM bot_flags WHERE key = 'quiz_reserve_version'",
@@ -10096,10 +9973,8 @@ function startQuizReserveWorker() {
           args: [QUIZ_RESERVE_VERSION]
         });
       }
-      return true;
     } catch (error) {
       logger.warn({ error: error?.message }, 'Réserve quiz : nettoyage impossible.');
-      return false;
     }
   })();
 
@@ -10120,7 +9995,7 @@ function startQuizReserveWorker() {
     setTimeout(loop, delay);
   };
 
-  quizReserveInitPromise.finally(() => setTimeout(loop, 8000));
+  setTimeout(loop, 45 * 1000);
 }
 
 let lastQuizGenerationError = '';
@@ -10608,18 +10483,27 @@ async function startAutoQuiz(session) {
 
     if (autoQuizzes.get(jid) !== session) return;
 
-    if (questions.length < session.total) {
+    if (questions.length < 3) {
       autoQuizzes.delete(jid);
       clearAutoQuizTimers(session);
       await quizSend(jid, {
-        text: `⚠️ Je n'ai validé que ${questions.length}/${session.total} questions de niveau ${session.level}. Je préfère annuler plutôt que de te proposer un quiz incomplet ou des questions d'un autre niveau. Le stock va continuer à se remplir ; réessaie ensuite.` +
-          (cleanEnv(process.env.XPLAY_DEBUG) === '1' && lastQuizGenerationError ? `\n\n🛠️ Diagnostic : ${lastQuizGenerationError}` : '')
-      }).catch(() => {});
+        text:
+          '⚠️ Impossible de préparer les questions pour le moment. Réessaie avec Xquiz dans un instant.' +
+          (cleanEnv(process.env.XPLAY_DEBUG) === '1' && lastQuizGenerationError
+            ? `\n\n🛠️ Diagnostic : ${lastQuizGenerationError}`
+            : '')
+      });
       return;
     }
 
+    if (questions.length < session.total) {
+      await quizSend(jid, {
+        text: `⚠️ Seulement ${questions.length} question${questions.length > 1 ? 's' : ''} disponible${questions.length > 1 ? 's' : ''} sur ${session.total} demandées : on joue avec celles-là.`
+      }).catch(() => {});
+    }
+
     session.questions = questions;
-    // Ne pas modifier le nombre demandé : chaque session respecte le format choisi.
+    session.total = questions.length;
     session.stage = 'running';
     session.index = -1;
 
