@@ -145,6 +145,7 @@ let isBotSleeping = false;
 let isKaydenOnly = false;
 let botFlagsLoaded = false;
 let botFlagsLastTry = 0;
+let botFlagsLoadPromise = null;
 
 const PROCESS_STARTED_AT = Date.now();
 const processedMessages = new Set();
@@ -796,13 +797,20 @@ function isBotMentioned(message) {
 // 12. PROTECTION CONTRE LES DOUBLONS
 // ------------------------------------------------------------
 
+function getMessageDedupKey(message) {
+  const jid = normalizeJid(message?.key?.remoteJid || '');
+  const id = String(message?.key?.id || '').trim();
+  if (!jid || !id) return '';
+  return `${jid}::${id}`;
+}
+
 function hasProcessedMessage(message) {
-  const id = message?.key?.id;
+  const dedupKey = getMessageDedupKey(message);
 
-  if (!id) return false;
-  if (processedMessages.has(id)) return true;
+  if (!dedupKey) return false;
+  if (processedMessages.has(dedupKey)) return true;
 
-  processedMessages.add(id);
+  processedMessages.add(dedupKey);
 
   if (processedMessages.size > 5000) {
     processedMessages.delete(processedMessages.values().next().value);
@@ -9389,13 +9397,12 @@ async function prepareBankQuizQuestions(session, notify = null) {
       (a, b) => (universeLast.get(normalizeLoose(a.univers || '')) || 0) - (universeLast.get(normalizeLoose(b.univers || '')) || 0)
     );
 
-  // Questions déjà posées : les plus anciennes d'abord, jamais celles posées il y a peu
-  const byOldest = list => shuffleInPlace([...list]).sort((a, b) => askedAt(a) - askedAt(b));
-
+  // Ne jamais remettre une question déjà posée dans la sélection normale.
+  // L'historique est persistant dans Turso : les questions épuisées sont remplacées
+  // par une génération IA plutôt que recyclées en boucle.
   const build = extra => [
-    ...extra,
-    ...byUniverseRotation([...fromBank, ...fromReserve].filter(isFresh)),
-    ...byOldest([...fromBank, ...fromReserve].filter(q => !isFresh(q)))
+    ...extra.filter(isFresh),
+    ...byUniverseRotation([...fromBank, ...fromReserve].filter(isFresh))
   ];
 
   const pick = candidates => {
@@ -9436,7 +9443,7 @@ async function prepareBankQuizQuestions(session, notify = null) {
       });
       if (live.length) picked = pick(build(live));
     } catch (error) {
-      logger.warn({ error: error?.message }, 'Quiz : génération en direct impossible, questions déjà posées réutilisées.');
+      logger.warn({ error: error?.message }, 'Quiz : génération en direct impossible ; les questions déjà posées restent exclues.');
     } finally {
       quizLiveGenerations--;
     }
@@ -10701,22 +10708,29 @@ async function handleAutoQuizCommand(jid, message, command, args, ownerCommand) 
 
 async function ensureBotFlagsLoaded() {
   if (botFlagsLoaded) return;
+  if (botFlagsLoadPromise) return botFlagsLoadPromise;
   if (Date.now() - botFlagsLastTry < 30000) return;
   botFlagsLastTry = Date.now();
 
-  try {
-    const res = await executeDbWithRetry({
-      sql: "SELECT key, value FROM bot_flags WHERE key IN ('kayden_only', 'firewall')",
-      args: []
-    });
-    for (const row of res.rows || []) {
-      if (row.key === 'kayden_only') isKaydenOnly = String(row.value || '') === '1';
-      if (row.key === 'firewall') firewallConfig.enabled = String(row.value || '') === '1';
+  botFlagsLoadPromise = (async () => {
+    try {
+      const res = await executeDbWithRetry({
+        sql: "SELECT key, value FROM bot_flags WHERE key IN ('kayden_only', 'firewall')",
+        args: []
+      });
+      for (const row of res.rows || []) {
+        if (row.key === 'kayden_only') isKaydenOnly = String(row.value || '') === '1';
+        if (row.key === 'firewall') firewallConfig.enabled = String(row.value || '') === '1';
+      }
+      botFlagsLoaded = true;
+    } catch (error) {
+      logger.warn({ error: error?.message }, 'Mode Kayden : lecture impossible.');
+    } finally {
+      botFlagsLoadPromise = null;
     }
-    botFlagsLoaded = true;
-  } catch (error) {
-    logger.warn({ error: error?.message }, 'Mode Kayden : lecture impossible.');
-  }
+  })();
+
+  return botFlagsLoadPromise;
 }
 
 async function setKaydenOnly(enabled) {
@@ -11186,8 +11200,8 @@ async function handleIncomingMessage(message) {
 
   if (hasProcessedMessage(message)) return;
 
-  const requestId = message.key.id;
-  if (activeRequests.has(requestId)) return;
+  const requestId = getMessageDedupKey(message);
+  if (!requestId || activeRequests.has(requestId)) return;
 
   activeRequests.add(requestId);
 
@@ -11494,6 +11508,8 @@ async function startBot() {
       retryRequestDelayMs: 500,
       printQRInTerminal: false,
       syncFullHistory: false,
+      // Désactive explicitement la synchronisation d'historique (mesure de sécurité Baileys).
+      shouldSyncHistoryMessage: () => false,
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
       getMessage: async key => {
@@ -11532,6 +11548,7 @@ async function startBot() {
     sock = socket;
 
     socket.ev.on('creds.update', async () => {
+      if (socket !== sock || isShuttingDown) return;
       try {
         await saveCreds();
       } catch (error) {
@@ -11543,12 +11560,14 @@ async function startBot() {
       if (state.creds.registered || pairingTimer || pairingRequested) return;
       pairingRequested = true;
       await sleep(2500);
-      if (socket !== sock || state.creds.registered) return;
+      if (socket !== sock || state.creds.registered || isShuttingDown) return;
       await requestPairingCode(socket);
       pairingTimer = setInterval(() => requestPairingCode(socket), 10000);
     };
 
     socket.ev.on('connection.update', async update => {
+      // Ignore les événements tardifs d'une ancienne socket après reconnexion.
+      if (socket !== sock || isShuttingDown) return;
       const { connection, lastDisconnect, qr } = update;
 
       if ((qr || connection === 'connecting') && !state.creds.registered && !pairingTimer) {
@@ -11619,7 +11638,17 @@ async function startBot() {
     });
 
     socket.ev.on('messages.upsert', async event => {
+      // Une ancienne socket ne doit jamais traiter les messages après remplacement.
+      if (socket !== sock || isShuttingDown) return;
       if (!event?.messages?.length) return;
+
+      // Baileys recommande d'ignorer les upserts portant un requestId :
+      // ils peuvent provenir d'un mécanisme de renvoi / synchronisation et ne sont pas
+      // des messages entrants fiables à router comme des commandes utilisateur.
+      if (event.requestId) {
+        logger.warn({ type: event.type }, 'Événement messages.upsert ignoré : requestId présent.');
+        return;
+      }
 
       const firstKey = event.messages[0]?.key || {};
 
@@ -11634,10 +11663,13 @@ async function startBot() {
         'Événement de messages reçu'
       );
 
-      if (!['notify', 'append'].includes(event.type)) return;
+      // Seuls les messages reçus en temps réel déclenchent des commandes.
+      // Les événements "append" correspondent au chargement/rattrapage d'historique.
+      if (event.type !== 'notify') return;
 
       for (const message of event.messages) {
-        if (!message?.message) continue;
+        if (socket !== sock || isShuttingDown) break;
+        if (!message?.message || !message?.key?.id || !message?.key?.remoteJid) continue;
 
         // Mode Kayden : tous les messages des autres sont ignorés, partout
         await ensureBotFlagsLoaded();
@@ -11666,12 +11698,19 @@ async function startBot() {
     });
 
     socket.ev.on('messages.reaction', async events => {
+      if (socket !== sock || isShuttingDown) return;
       for (const item of events || []) {
+        if (socket !== sock || isShuttingDown) break;
         try {
+          // Baileys place la clé du message de l'auteur de la réaction dans reaction.key;
+          // item.key reste la clé du message auquel on a réagi.
           const reactorKey = item?.reaction?.key || {};
           const byJid = getMessageSender({
             key: { ...reactorKey, remoteJid: reactorKey.remoteJid || item?.key?.remoteJid }
           });
+
+          await ensureBotFlagsLoaded();
+          if (isKaydenOnly && !isOwner(byJid)) continue;
 
           await applyQuizReaction({
             chatJid: item?.key?.remoteJid,
@@ -11699,7 +11738,7 @@ async function startBot() {
 // 28. ARRÊT PROPRE ET PROTECTION CONTRE LES CRASHS
 // ------------------------------------------------------------
 
-async function shutdown(signal) {
+async function shutdown(signal, exitCode = 0) {
   if (isShuttingDown) return;
 
   isShuttingDown = true;
@@ -11721,7 +11760,7 @@ async function shutdown(signal) {
   connectionStatus = 'Arrêté';
 
   await releaseInstanceLock();
-  process.exit(0);
+  process.exit(exitCode);
 }
 
 process.on('SIGTERM', () => shutdown('SIGTERM'));
@@ -11732,7 +11771,18 @@ process.on('unhandledRejection', reason => {
 });
 
 process.on('uncaughtException', error => {
-  logger.error({ error: error?.message || String(error) }, 'Exception non gérée.');
+  logger.error(
+    { error: error?.message || String(error) },
+    'Exception non gérée : arrêt propre et redémarrage nécessaires.'
+  );
+  if (isShuttingDown) {
+    process.exit(1);
+    return;
+  }
+  shutdown('uncaughtException', 1).catch(shutdownError => {
+    logger.error({ error: shutdownError?.message || String(shutdownError) }, 'Arrêt fatal incomplet.');
+    process.exit(1);
+  });
 });
 
 // ------------------------------------------------------------
