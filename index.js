@@ -307,6 +307,11 @@ async function initDatabase(force = false) {
           last_daily INTEGER NOT NULL DEFAULT 0,
           created_at INTEGER NOT NULL
         )`,
+      `CREATE TABLE IF NOT EXISTS wa_names (
+          jid TEXT PRIMARY KEY,
+          push_name TEXT NOT NULL DEFAULT '',
+          updated_at INTEGER NOT NULL
+        )`,
       `CREATE TABLE IF NOT EXISTS user_memory (
           user_jid TEXT PRIMARY KEY,
           display_name TEXT NOT NULL DEFAULT '',
@@ -1597,6 +1602,66 @@ async function fetchVerifiedFacts(query = '') {
 
   const settled = await Promise.all(tasks);
   return settled.flat().filter(Boolean).join('\n\n').slice(0, 7000);
+}
+
+// Pseudo WhatsApp ACTUEL de chaque personne : mis à jour à chaque message et à chaque changement de contact
+const waNameCache = new Map();
+
+async function rememberWaName(jid, name) {
+  const key = normalizeJid(jid);
+  const clean = String(name || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+  if (!key || !clean) return;
+  if (waNameCache.get(key) === clean) return;
+  waNameCache.set(key, clean);
+
+  try {
+    await db.execute({
+      sql: `INSERT INTO wa_names (jid, push_name, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(jid) DO UPDATE SET push_name = excluded.push_name, updated_at = excluded.updated_at`,
+      args: [key, clean, Date.now()]
+    });
+  } catch (error) {
+    logger.warn({ error: error?.message }, 'Impossible d’enregistrer le pseudo WhatsApp.');
+  }
+}
+
+async function getWaName(jid) {
+  const key = normalizeJid(jid);
+  if (!key) return '';
+  if (waNameCache.has(key)) return waNameCache.get(key);
+
+  try {
+    const res = await db.execute({ sql: 'SELECT push_name FROM wa_names WHERE jid = ?', args: [key] });
+    const name = String(res.rows?.[0]?.push_name || '').trim();
+    if (name) waNameCache.set(key, name);
+    return name;
+  } catch {
+    return '';
+  }
+}
+
+// Un identifiant @lid n'est pas un numéro : on retrouve le vrai numéro pour avoir le bon pays et le bon compte XP
+async function resolvePhoneJid(jid, groupJid = '') {
+  const raw = normalizeJid(jid);
+  if (!raw || !/@lid$/i.test(raw)) return raw;
+
+  try {
+    const pn = await sock?.signalRepository?.lidMapping?.getPNForLID?.(raw);
+    if (pn && /@s\.whatsapp\.net$/i.test(normalizeJid(pn))) return normalizeJid(pn);
+  } catch {}
+
+  if (isGroupJid(groupJid)) {
+    try {
+      const meta = await getGroupMetadata(groupJid);
+      const found = (meta?.participants || []).find(
+        item => normalizeJid(item.id) === raw || normalizeJid(item.lid || '') === raw
+      );
+      const pn = found?.phoneNumber || found?.jid || '';
+      if (pn && /@s\.whatsapp\.net$/i.test(normalizeJid(pn))) return normalizeJid(pn);
+    } catch {}
+  }
+
+  return raw;
 }
 
 async function getUserMemory(userJid) {
@@ -2966,6 +3031,7 @@ const RANKER_TIERS = [
 
 function cardSafeText(value, fallback = 'Joueur', max = 18) {
   const cleaned = String(value || '')
+    .normalize('NFKC')
     .replace(/[^\u0020-\u007E\u00A0-\u00FF]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
@@ -3256,7 +3322,7 @@ async function resolveProfileTarget(message, sender) {
   const mentioned = ctx?.mentionedJid?.[0];
   const quotedSender = ctx?.stanzaId && ctx?.participant ? ctx.participant : '';
   const rawTarget = mentioned || quotedSender || sender;
-  const targetJid = normalizeJid(rawTarget) || sender;
+  const targetJid = (await resolvePhoneJid(rawTarget, message?.key?.remoteJid)) || sender;
 
   let avatarBuffer = null;
   try {
@@ -3270,15 +3336,15 @@ async function resolveProfileTarget(message, sender) {
   }
 
   const mem = await getUserMemory(targetJid);
-  const senderPush = targetJid === sender ? String(message?.pushName || '').trim() : '';
-  if (senderPush && !mem.name) {
-    saveUserMemory(targetJid, senderPush, mem.facts || '').catch(() => {});
-  }
-  const displayName =
-    mem.name ||
-    senderPush ||
-    getNumber(targetJid) ||
-    'Ranker';
+  const livePush = targetJid === sender ? String(message?.pushName || '').trim() : '';
+  if (livePush) rememberWaName(targetJid, livePush).catch(() => {});
+
+  // Priorité au pseudo WhatsApp actuel (jamais l'ancien nom figé dans la mémoire)
+  const waName =
+    livePush ||
+    (await getWaName(targetJid)) ||
+    (normalizeJid(rawTarget) !== targetJid ? await getWaName(rawTarget) : '');
+  const displayName = waName || mem.name || getNumber(targetJid) || 'Ranker';
 
   return { targetJid, displayName, avatarBuffer };
 }
@@ -3457,7 +3523,17 @@ async function sendVisualStatCard(jid, message, sender, command) {
     const animatedBuffer = await animateProfileCardPng(cardBuffer, cardData);
     await sock.sendMessage(
       jid,
-      { video: animatedBuffer, mimetype: 'video/mp4', fileName: 'Sitri-Nel-Card.mp4', gifPlayback: false },
+      {
+        video: animatedBuffer,
+        mimetype: 'video/mp4',
+        fileName: 'Sitri-Nel-Card.mp4',
+        gifPlayback: false,
+        caption:
+          `👤 ${displayName}\n` +
+          `🌍 ${country?.name || 'Pays inconnu'}${country?.dial ? ` (+${country.dial})` : ''}\n` +
+          `⭐ ${xp} XP • Niveau ${level} • ${rankLabel}\n` +
+          `💠 ${coins} XCoins • 🏆 #${position}/${totalUsers}`
+      },
       { quoted: message }
     );
   } catch (error) {
@@ -6507,7 +6583,7 @@ async function handleStockCommand(jid, message) {
     const history = await loadQuizHistory(category);
     const parts = [];
 
-    for (const [level, label] of [['facile', 'facile'], ['moyen', 'moyen'], ['eleve', 'difficile']]) {
+    for (const [level, label] of quizLevelsFor(category).map(l => [l, l === 'eleve' ? 'difficile' : l])) {
       const texts = bankQuestionTexts(category, level);
       if (!quizAiDisabled()) {
         for (const row of await quizReserveRows(category, level)) {
@@ -6636,11 +6712,11 @@ async function handleDiagCommand(jid, message) {
     const parts = [];
     for (const category of ['multivers', 'cg']) {
       const counts = [];
-      for (const level of ['facile', 'moyen', 'eleve']) counts.push((await quizReserveRows(category, level)).length);
+      for (const level of quizLevelsFor(category)) counts.push((await quizReserveRows(category, level)).length);
       parts.push(`${category} ${counts.join('/')}`);
     }
     lines.push(
-      `🧠 Questions IA : ${quizAiDisabled() ? 'désactivées (clé Gemini/Groq/OpenRouter absente ou QUIZ_AI=0)' : 'actives'} • réserve facile/moyen/difficile : ${parts.join(' • ')}`
+      `🧠 Questions IA : ${quizAiDisabled() ? 'désactivées (clé Gemini/Groq/OpenRouter absente ou QUIZ_AI=0)' : 'actives'} • réserve facile/moyen/intermédiaire(CG, Multivers)/difficile : ${parts.join(' • ')}`
     );
   } catch {
     lines.push(`🧠 Questions IA : ${quizAiDisabled() ? 'désactivées' : 'actives'}`);
@@ -8995,14 +9071,23 @@ Réponds en JSON : {"correct": true} ou {"correct": false}`,
 const AUTO_QUIZ_LEVELS = {
   facile: { label: 'Facile', icon: '🟢' },
   moyen: { label: 'Moyen', icon: '🟡' },
+  intermediaire: { label: 'Intermédiaire', icon: '🟠' },
   eleve: { label: 'Difficile', icon: '🔴' }
 };
+
+// CG et Multivers ont 4 niveaux ; ID et IDV gardent facile / moyen / difficile
+function quizLevelsFor(category) {
+  return category === 'multivers' || category === 'cg'
+    ? ['facile', 'moyen', 'intermediaire', 'eleve']
+    : ['facile', 'moyen', 'eleve'];
+}
 
 function matchQuizLevel(text) {
   const n = normalizeLoose(text);
   if (!n) return null;
   if (['facile', 'easy', 'simple'].includes(n)) return 'facile';
-  if (['moyen', 'medium', 'normal', 'intermediaire'].includes(n)) return 'moyen';
+  if (['moyen', 'medium', 'normal'].includes(n)) return 'moyen';
+  if (['intermediaire', 'intermediare', 'inter', 'interm', 'intermedaire'].includes(n)) return 'intermediaire';
   if (['eleve', 'haut', 'difficile', 'hard', 'expert', 'dur'].includes(n)) return 'eleve';
   return null;
 }
@@ -9624,6 +9709,9 @@ function quizMultiversFocus(level) {
   if (level === 'eleve') {
     return `porter sur le SCÉNARIO en profondeur (intrigue, motivations, plans, causes et conséquences), jamais sur un simple nom ; varie l'angle d'une question à l'autre, par exemple : ${shuffleInPlace([...QUIZ_SCENARIO_ANGLES]).slice(0, 4).join(' ; ')} ;`;
   }
+  if (level === 'intermediaire') {
+    return "porter sur un fait PRÉCIS et pointu de l'histoire (événement d'un arc, origine d'un personnage ou d'un objet, personnage secondaire important), avec une réponse courte, SANS question de compréhension ;";
+  }
   return "porter sur le FONCTIONNEMENT ou l'origine d'un pouvoir, d'une technique ou d'une particularité de personnage (le « grâce à quoi / comment »), avec une réponse courte (un nom ou un terme précis), plus profond qu'une simple question de nom ;";
 }
 
@@ -9635,6 +9723,9 @@ function quizLevelInstruction(category, level) {
     if (level === 'eleve') {
       return "DIFFICILE — SCÉNARIO POUSSÉ (réservé aux fans experts) : questions de COMPRÉHENSION PROFONDE du scénario : les motivations exactes d'un personnage, le but précis d'un plan, la cause ou la conséquence d'un événement (« Pourquoi... ? », « Dans quel but... ? », « Selon [personnage], pourquoi... ? »). INTERDIT : les noms et les faits que tout fan connaît (héros, méchant principal, technique ou lieu célèbre), les questions de simple nom. Si un fan moyen peut répondre sans réfléchir, la question est TROP FACILE. Exemple de difficulté (ne le reprends pas) : « Selon Tengen, pourquoi Kenjaku a-t-il organisé la traque meurtrière ? »";
     }
+    if (level === 'intermediaire') {
+      return "INTERMÉDIAIRE : question précise de fan assidu, plus pointue que le niveau moyen : un événement précis d'un arc (qui a fait quoi), l'origine d'un personnage, d'un objet ou d'une capacité, un personnage secondaire important. Réponse courte (un nom ou un terme précis). PAS de question de compréhension (« pourquoi ») : elles sont réservées au niveau difficile. Un fan régulier n'est pas sûr de répondre. Exemple de difficulté (ne le reprends pas) : « Dans Naruto, quel ninja a tué Asuma Sarutobi ? »";
+    }
     return "MOYEN : question un peu plus profonde, de fan régulier : le fonctionnement ou l'origine d'un pouvoir, d'une technique ou d'une particularité de personnage (« grâce à quoi », « comment »). Réponse courte (un nom ou un terme précis) que seul un fan régulier connaît, pas une simple question de nom. Exemple de difficulté (ne le reprends pas) : « Grâce à quoi Gojo utilise-t-il l'énergie occulte sans en gaspiller une goutte ? »";
   }
 
@@ -9642,7 +9733,10 @@ function quizLevelInstruction(category, level) {
     return "FACILE : culture de base que presque tout le monde connaît (capitales très célèbres, planètes, animaux, couleurs, grands monuments). Exemple de difficulté (ne le reprends pas) : « Quelle planète est la plus proche du Soleil ? »";
   }
   if (level === 'eleve') {
-    return "DIFFICILE (adulte cultivé ou étudiant) : histoire précise (traités, batailles, causes), sciences (lois, formules, explications de phénomènes), littérature et arts d'auteurs étrangers, géographie moins connue, mais réponse claire et incontestable. INTERDIT : capitales ou personnages très célèbres, dates scolaires de base, tout ce qu'un collégien sait. Exemples de difficulté (ne les reprends pas) : « Quel traité de 1494 a partagé le Nouveau Monde entre l'Espagne et le Portugal ? », « Pourquoi les saisons existent-elles ? »";
+    return "DIFFICILE — QUESTIONS DE COMPRÉHENSION (« Pourquoi ? », « Comment ? », « Quelle est la cause ou la conséquence de... ? ») pour adulte cultivé ou étudiant : histoire précise (traités, batailles, causes), sciences (lois, formules, explications de phénomènes), littérature et arts d'auteurs étrangers, géographie moins connue, mais réponse claire et incontestable. INTERDIT : capitales ou personnages très célèbres, dates scolaires de base, tout ce qu'un collégien sait. Exemples de difficulté (ne les reprends pas) : « Quel traité de 1494 a partagé le Nouveau Monde entre l'Espagne et le Portugal ? », « Pourquoi les saisons existent-elles ? »";
+  }
+  if (level === 'intermediaire') {
+    return "INTERMÉDIAIRE : niveau bac / études supérieures légères : faits précis moins évidents (acteurs et dates de grands événements historiques, scientifiques et leurs découvertes, auteurs et œuvres, géographie moins courante). Réponse courte. Plus dur que le niveau moyen, mais PAS de question de compréhension (« pourquoi »), réservées au niveau difficile. Exemple de difficulté (ne le reprends pas) : « Quel chimiste a établi la classification périodique des éléments en 1869 ? »";
   }
   return "MOYEN : niveau lycée / curieux ; il faut avoir un peu appris ou lu pour répondre (capitales moins évidentes, dates majeures, auteurs, découvertes). Exemple de difficulté (ne le reprends pas) : « Quelle est la capitale de l'Australie ? »";
 }
@@ -9835,7 +9929,7 @@ Réponds en JSON : {"items":[{"n":1,"same":true,"ok":true,${multivers ? '"univer
   const byN = new Map();
   for (const item of verdict?.items || []) byN.set(Number(item?.n), item);
 
-  const band = { facile: [1, 2], moyen: [3, 3], eleve: [4, 5] }[level] || [1, 5];
+  const band = { facile: [1, 2], moyen: [3, 3], intermediaire: [3, 4], eleve: [4, 5] }[level] || [1, 5];
 
   return list.filter((q, i) => {
     const v = byN.get(i + 1);
@@ -9877,7 +9971,7 @@ async function generateTextQuizQuestions(category, total, level = 'moyen', onPro
       'aucune';
 
     // Niveau difficile : surtout des questions de compréhension (« pourquoi ? »), jugées sur le sens
-    const explicationShare = level === 'eleve' ? (category === 'multivers' ? 0.7 : 0.4) : 0;
+    const explicationShare = level === 'eleve' ? (category === 'multivers' ? 0.9 : 0.7) : 0;
     const nExplication = Math.round(need * explicationShare);
     const typeSpec = nExplication
       ? `
@@ -10018,12 +10112,12 @@ Réponds en JSON : {"questions":[{${schema},"person":false}]}`;
 // Le bot prépare en arrière-plan, pour chaque catégorie et chaque niveau, des questions vérifiées :
 // au lancement d'un quiz elles sont prêtes tout de suite et les questions ne se répètent plus.
 
-const QUIZ_RESERVE_TARGET = 150;
+const QUIZ_RESERVE_TARGET = 200;
 const QUIZ_RESERVE_BATCH = 10;
-const QUIZ_FRESH_TARGET = 120; // questions neuves visées par catégorie et niveau
-const QUIZ_RESERVE_MAX_ROWS = 400;
+const QUIZ_FRESH_TARGET = 200; // questions neuves visées par catégorie et niveau
+const QUIZ_RESERVE_MAX_ROWS = 600;
 const QUIZ_RESERVE_DAILY_BATCHES = 50; // plafond par jour pour ménager les quotas des IA
-const QUIZ_RESERVE_VERSION = 'v5';
+const QUIZ_RESERVE_VERSION = 'v6';
 let quizReserveDay = '';
 let quizReserveDayCount = 0;
 const quizReserveDemand = new Set();
@@ -10093,7 +10187,7 @@ async function refillQuizReserveOnce() {
     let best = null;
     for (const category of ['multivers', 'cg']) {
       const history = await loadQuizHistory(category);
-      for (const level of ['facile', 'moyen', 'eleve']) {
+      for (const level of quizLevelsFor(category)) {
         const parsed = [];
         for (const row of await quizReserveRows(category, level)) {
           try {
@@ -10733,7 +10827,7 @@ async function handleAutoQuizMessage(jid, message, text, sender) {
       text:
         `*╭─〔 ⌬ SITRI~QUIZ 〕*\n*│*\n` +
         `*├ ◈ ${AUTO_QUIZ_CATEGORIES[category].icon} ${AUTO_QUIZ_CATEGORIES[category].label}*\n` +
-        `*│*\n*├ ◈ Quel niveau ?*\n*├ ◈ 🟢 Facile • 🟡 Moyen • 🔴 Difficile*\n*│*\n` +
+        `*│*\n*├ ◈ Quel niveau ?*\n*├ ◈ ${quizLevelsFor(category).map(l => `${AUTO_QUIZ_LEVELS[l].icon} ${AUTO_QUIZ_LEVELS[l].label}`).join(' • ')}*\n*│*\n` +
         `*├ ◈ Réponds à ce message avec le niveau*\n*╰━━━━━━━━━━━━━━━━━━━━━*`
     }, { quoted: message });
     session.promptId = sent?.key?.id || null;
@@ -10742,8 +10836,9 @@ async function handleAutoQuizMessage(jid, message, text, sender) {
 
   if (session.stage === 'level') {
     if (!sameUser(sender, session.host)) return false;
-    const level = matchQuizLevel(text);
+    let level = matchQuizLevel(text);
     if (!level) return false;
+    if (!quizLevelsFor(session.category).includes(level)) level = 'moyen'; // ID / IDV : pas d'intermédiaire
 
     session.level = level;
     session.stage = 'count';
@@ -11024,6 +11119,11 @@ async function processCommand(message) {
 
   if (!message.key?.fromMe) {
     updateMemoryFromMessage(sender, message?.pushName || '', text).catch(() => {});
+    if (message?.pushName) {
+      rememberWaName(sender, message.pushName).catch(() => {});
+      const rawParticipant = message?.key?.participant || message?.key?.remoteJid || '';
+      if (/@lid$/i.test(String(rawParticipant))) rememberWaName(rawParticipant, message.pushName).catch(() => {});
+    }
     if (!isBotSleeping) {
       grantPassiveMessageXp(sender).catch(() => {});
     }
@@ -11918,6 +12018,20 @@ async function startBot() {
         }
       }
     });
+
+    const onContacts = contacts => {
+      try {
+        for (const contact of contacts || []) {
+          const name = contact?.notify || contact?.verifiedName || '';
+          if (!name) continue;
+          if (contact.id) rememberWaName(contact.id, name).catch(() => {});
+          if (contact.phoneNumber) rememberWaName(contact.phoneNumber, name).catch(() => {});
+          if (contact.lid) rememberWaName(contact.lid, name).catch(() => {});
+        }
+      } catch {}
+    };
+    socket.ev.on('contacts.upsert', onContacts);
+    socket.ev.on('contacts.update', onContacts);
 
     socket.ev.on('messages.reaction', async events => {
       if (socket !== sock || isShuttingDown) return;
