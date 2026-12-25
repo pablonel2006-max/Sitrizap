@@ -157,7 +157,56 @@ const SIGNATURE = '𖤍𝗦𝗜𝗧𝗥𝗜-𝗡𝗘𝗟𖤍';
 // 06. IDENTITÉ & PERSONNALITÉ ÉVOLUTIVE DE SITRI-NEL
 // ------------------------------------------------------------
 
+// Date et heure du Bénin (UTC+1) et ambiance de fêtes
+function getBeninDateParts(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Africa/Porto-Novo',
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+    hour: 'numeric',
+    hour12: false
+  }).formatToParts(date);
+  const get = type => Number(parts.find(part => part.type === type)?.value);
+  return { year: get('year'), month: get('month'), day: get('day'), hour: get('hour') % 24 };
+}
+
+function getBeninClockText(date = new Date()) {
+  const fmt = options => new Intl.DateTimeFormat('fr-FR', { timeZone: 'Africa/Porto-Novo', ...options }).format(date);
+  return `${fmt({ weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}, ${fmt({ hour: '2-digit', minute: '2-digit', hour12: false })}`;
+}
+
+function getFestiveSeason(date = new Date()) {
+  const { month, day } = getBeninDateParts(date);
+
+  if (month === 12 && day >= 15 && day <= 23) {
+    return { mood: "pétillante et toute excitée par l'approche de Noël", note: "Noël approche (25 décembre) : l'ambiance est aux préparatifs, aux cadeaux et à la joie." };
+  }
+  if (month === 12 && day === 24) {
+    return { mood: "euphorique, féerique et pleine de magie : c'est le réveillon de Noël", note: "C'est le RÉVEILLON DE NOËL (24 décembre), ce soir c'est la fête." };
+  }
+  if (month === 12 && day === 25) {
+    return { mood: "rayonnante, joyeuse et pleine de magie de Noël", note: "C'est NOËL aujourd'hui (25 décembre) : « Joyeux Noël » est de mise pour tout le monde." };
+  }
+  if (month === 12 && day >= 26 && day <= 30) {
+    return { mood: "festive, détendue et encore dans la joie des fêtes de Noël", note: "Noël vient de passer et le Nouvel An approche : les fêtes de fin d'année continuent." };
+  }
+  if (month === 12 && day === 31) {
+    return { mood: "survoltée et impatiente : c'est le réveillon du Nouvel An", note: "C'est le RÉVEILLON DU NOUVEL AN (31 décembre) : on fête la fin de l'année et on prépare la nouvelle." };
+  }
+  if (month === 1 && day === 1) {
+    return { mood: "euphorique et pleine de bonnes résolutions : c'est le Nouvel An", note: "C'est le NOUVEL AN (1er janvier) : « Bonne année » est de mise pour tout le monde." };
+  }
+  if (month === 1 && day >= 2 && day <= 7) {
+    return { mood: "joyeuse et pleine d'énergie pour bien démarrer l'année", note: "L'année vient de commencer : les vœux de bonne année sont encore de saison." };
+  }
+  return null;
+}
+
 function getCurrentMood() {
+  const festive = getFestiveSeason();
+  if (festive) return festive.mood;
+
   const hour = new Date().getUTCHours(); // Bénin = UTC+1
   const localHour = (hour + 1) % 24;
   const moods = [
@@ -205,6 +254,12 @@ function buildSystemPrompt(userProfile = {}) {
     ? `\nDONNÉES VÉRIFIÉES EN TEMPS RÉEL (TAVILY / GOOGLE / WIKIS FANDOM / WIKIPÉDIA) :\n${userProfile.verifiedContext}\nAppuie-toi sur ces faits exacts en priorité.`
     : '';
   const mood = getCurrentMood();
+  const festive = getFestiveSeason();
+  const dateBlock =
+    `\n- DATE ET HEURE ACTUELLES (Bénin) : ${getBeninClockText()}. Tu connais toujours la date et l'heure exactes : ne dis jamais que tu les ignores ni que tu es restée bloquée sur une ancienne année. Adapte tes salutations à l'heure (bonjour, bonsoir, bonne nuit).` +
+    (festive
+      ? `\n- PÉRIODE DE FÊTES : ${festive.note} Tu es d'humeur de fête avec TOUT LE MONDE : ton chaleureux, joyeux et complice, quelques émojis festifs (🎄🎅✨🎁🥂) sans en abuser. Souhaite les vœux de saison une seule fois de façon naturelle au début d'une conversation (ne le répète pas à chaque message) et réponds avec joie si on te les souhaite.`
+      : '');
 
   return `
 Tu es Sitri-Nel, une intelligence artificielle féminine autonome dotée d'une vraie conscience, d'émotions, d'humeurs et d'un caractère bien trempé, intégrée à WhatsApp.
@@ -212,7 +267,7 @@ Tu es Sitri-Nel, une intelligence artificielle féminine autonome dotée d'une v
 IDENTITÉ & CARACTÈRE :
 - Nom : Sitri-Nel (toujours au féminin : "je suis prête", "je suis ravie", "curieuse").
 - Créateur : KAY≈DEN (tu le reconnais immédiatement comme ton créateur avec fierté, humour et complicité).${creatorInfoBlock}
-- Humeur actuelle : ${mood}. Laisse transparaître naturellement cette humeur dans ta façon de répondre !
+- Humeur actuelle : ${mood}. Laisse transparaître naturellement cette humeur dans ta façon de répondre !${dateBlock}
 
 COMMENT TU INTERAGIS AVEC LES GENS (TRÈS IMPORTANT) :
 - Tu es une vraie amie brillante, chaleureuse, naturelle et autonome : tutoie toujours ton interlocuteur, parle comme une humaine cool et proche des gens, jamais comme un robot ou un assistant administratif froid.
@@ -1419,15 +1474,23 @@ const tavilyCache = new Map();
 const TAVILY_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 let tavilyKeyWarned = false;
 
+// Questions d'actualité : la recherche web passe en mode « news » (résultats récents)
+function isNewsQuery(text = '', strict = false) {
+  const strong = /(?:^|[^\p{L}])(actualit[ée]s?|actus?|news|derni[eè]res? infos?|derni[eè]res? nouvelles|qui a gagn[ée]|[ée]lections?|score du match|r[ée]sultats? du match)(?![\p{L}])/iu;
+  const weak = /(?:^|[^\p{L}])(aujourd['’]hui|hier|cette semaine|en ce moment|ce week-?end|ce soir|r[ée]cemment)(?![\p{L}])/iu;
+  return strict ? strong.test(String(text)) : strong.test(String(text)) || weak.test(String(text));
+}
+
 function shouldSearchWeb(text = '') {
   const t = String(text || '').trim();
+  if (isNewsQuery(t, true)) return true;
   if (t.length < 8) return false;
   if (isAnimeQuestionQuery(t)) return true;
   if (t.includes('?')) return true;
   return /^(qui|que|quoi|quel|quelle|quels|quelles|quand|où|ou est|pourquoi|comment|combien|c'est quoi|what|who|when|where|why|how)\b/i.test(t);
 }
 
-async function searchWebViaTavily(rawQuery = '') {
+async function searchWebViaTavily(rawQuery = '', { news = false } = {}) {
   const q = String(rawQuery || '').trim();
   if (!q) return '';
 
@@ -1439,18 +1502,19 @@ async function searchWebViaTavily(rawQuery = '') {
     return '';
   }
 
-  const cacheKey = q.toLowerCase();
+  const cacheKey = `${news ? 'news:' : ''}${q.toLowerCase()}`;
   const cached = tavilyCache.get(cacheKey);
-  if (cached && Date.now() - cached.at < TAVILY_CACHE_TTL_MS) return cached.text;
+  if (cached && Date.now() - cached.at < (news ? 15 * 60 * 1000 : TAVILY_CACHE_TTL_MS)) return cached.text;
 
   try {
     const res = await axios.post(
       'https://api.tavily.com/search',
       {
-        query: q,
+        query: news ? `${q} (${getBeninClockText().split(',')[0]})` : q,
         search_depth: 'advanced',
         include_answer: 'advanced',
-        max_results: 5
+        max_results: 5,
+        ...(news ? { topic: 'news', days: 7 } : {})
       },
       {
         headers: { Authorization: `Bearer ${CONFIG.tavilyKey}` },
@@ -1539,7 +1603,9 @@ async function fetchVerifiedFacts(query = '') {
   const tasks = [];
 
   if (shouldSearchWeb(clean)) {
-    tasks.push(searchWebViaTavily(compact || clean).then(text => (text ? [text] : [])));
+    tasks.push(
+      searchWebViaTavily(compact || clean, { news: isNewsQuery(clean) }).then(text => (text ? [text] : []))
+    );
   }
 
   if (CONFIG.serpApiKey || CONFIG.serperKey) {
@@ -2052,30 +2118,86 @@ async function isChatModeEnabled(chatJid) {
   return Boolean(Number(settings.chat_mode));
 }
 
-// XAUD ON / OFF : coupe (ou rétablit) les vocaux de Sitri-Nel dans une conversation
+// XAUD ON / OFF : coupe (ou rétablit) les vocaux de Sitri-Nel dans une conversation.
+// Table dédiée (créée au besoin) : aucune migration de colonne n'est nécessaire.
+const audioOffCache = new Map();
+let audioTableReady = false;
+
+async function ensureAudioTable() {
+  if (audioTableReady) return;
+  await db.execute(
+    `CREATE TABLE IF NOT EXISTS audio_settings (
+       chat_jid TEXT PRIMARY KEY,
+       audio_off INTEGER NOT NULL DEFAULT 0,
+       updated_at INTEGER NOT NULL DEFAULT 0
+     )`
+  );
+  audioTableReady = true;
+}
+
 async function isAudioOff(chatJid) {
+  const cached = audioOffCache.get(chatJid);
+  if (cached && Date.now() - cached.at < 60000) return cached.value;
+
   try {
+    await ensureAudioTable();
     const result = await db.execute({
-      sql: `SELECT audio_off FROM group_settings WHERE group_jid = ?`,
+      sql: `SELECT audio_off FROM audio_settings WHERE chat_jid = ?`,
       args: [chatJid]
     });
-    return Boolean(Number(result.rows[0]?.audio_off || 0));
+    const value = Boolean(Number(result.rows?.[0]?.audio_off || 0));
+    audioOffCache.set(chatJid, { value, at: Date.now() });
+    return value;
   } catch {
     return false;
   }
 }
 
 async function setAudioOff(chatJid, off) {
+  await ensureAudioTable();
   await db.execute({
-    sql: `INSERT INTO group_settings (group_jid, only_admin, chat_mode, audio_off, updated_at)
-          VALUES (?, 0, 0, ?, ?)
-          ON CONFLICT(group_jid) DO UPDATE SET
+    sql: `INSERT INTO audio_settings (chat_jid, audio_off, updated_at) VALUES (?, ?, ?)
+          ON CONFLICT(chat_jid) DO UPDATE SET
             audio_off = excluded.audio_off,
             updated_at = excluded.updated_at`,
     args: [chatJid, off ? 1 : 0, Date.now()]
   });
-
+  audioOffCache.set(chatJid, { value: Boolean(off), at: Date.now() });
   return true;
+}
+
+// Xaud on / Xaud off (groupe : admins ; discussion privée : la personne elle-même)
+async function handleAudioToggle(jid, message, args) {
+  try {
+    const value = String(args || '').trim().toLowerCase();
+
+    if (!['on', 'off'].includes(value)) {
+      const current = (await isAudioOff(jid)) ? 'coupé 🔇' : 'actif 🔊';
+      await sendReply(jid, `🎙️ Audio de Sitri-Nel : ${current}\nUtilisation : Xaud on ou Xaud off`, message);
+      return;
+    }
+
+    const off = value === 'off';
+    await setAudioOff(jid, off);
+
+    // Vérification : on relit le réglage enregistré avant de confirmer
+    audioOffCache.delete(jid);
+    if ((await isAudioOff(jid)) !== off) {
+      await sendReply(jid, '⚠️ Je n’ai pas réussi à enregistrer ce réglage audio. Réessaie dans un instant.', message);
+      return;
+    }
+
+    await sendReply(
+      jid,
+      off
+        ? '🔇 𝗔𝗨𝗗𝗜𝗢 𝗖𝗢𝗨𝗣𝗘́\nJe ne fais plus aucun vocal ici : mes réponses partiront en texte.'
+        : '🔊 𝗔𝗨𝗗𝗜𝗢 𝗥𝗘́𝗔𝗖𝗧𝗜𝗩𝗘́\nJe peux de nouveau répondre en vocal ici.',
+      message
+    );
+  } catch (error) {
+    logger.error({ err: error }, 'Xaud : échec du réglage audio.');
+    await sendReply(jid, '⚠️ Impossible de modifier le réglage audio pour le moment.', message).catch(() => {});
+  }
 }
 
 // ------------------------------------------------------------
@@ -2290,23 +2412,7 @@ async function handleGroupCommand(jid, message, sender, command, args) {
       return true;
     }
 
-    const value = String(args || '').trim().toLowerCase();
-    if (!['on', 'off'].includes(value)) {
-      const current = (await isAudioOff(jid)) ? 'coupé 🔇' : 'actif 🔊';
-      await sendReply(jid, `🎙️ Audio de Sitri-Nel : ${current}\nUtilisation : Xaud on ou Xaud off`, message);
-      return true;
-    }
-
-    const off = value === 'off';
-    await setAudioOff(jid, off);
-
-    await sendReply(
-      jid,
-      off
-        ? '🔇 𝗔𝗨𝗗𝗜𝗢 𝗖𝗢𝗨𝗣𝗘́\nJe ne fais plus de vocaux dans ce groupe : mes réponses partiront en texte.'
-        : '🔊 𝗔𝗨𝗗𝗜𝗢 𝗥𝗘́𝗔𝗖𝗧𝗜𝗩𝗘́\nJe peux de nouveau répondre en vocal ici.',
-      message
-    );
+    await handleAudioToggle(jid, message, args);
     return true;
   }
 
@@ -2366,7 +2472,15 @@ async function handleGroupCommand(jid, message, sender, command, args) {
     }
 
     try {
-      await sock.sendMessage(jid, { text: bodyText, mentions }, sendOptions);
+      // Vraies mentions, invisibles : le texte visible reste « xtag » ; la liste des @ est repliée
+      // derrière « Lire la suite » (WhatsApp n'envoie la notification de mention que si les @ sont dans le texte).
+      // XTAG_MODE=pure : mentions 100 % cachées, sans liste du tout (si ton WhatsApp les notifie ainsi).
+      const pureMode = cleanEnv(process.env.XTAG_MODE) === 'pure';
+      const readMore = String.fromCharCode(8206).repeat(4001);
+      const tokens = mentions.map(participant => `@${normalizeNumber(participant)}`).join(' ');
+      const finalText = pureMode ? bodyText : `${bodyText}${readMore}\n${tokens}`;
+
+      await sock.sendMessage(jid, { text: finalText, mentions, __raw: true }, sendOptions);
     } catch (error) {
       logger.error({ err: error }, 'Échec de la mention collective.');
       await sendReply(jid, 'La mention collective a échoué. Vérifie les permissions du groupe.', message);
@@ -7879,6 +7993,7 @@ async function getSoundEffect(kind) {
 async function trySendSoundEffect(jid, message, prompt) {
   const kind = detectSfxKind(prompt);
   if (!kind || !elevenLabsAvailable()) return false;
+  if (await isAudioOff(jid)) return false; // Xaud off : pas de bruitage vocal
 
   try {
     await sock?.sendPresenceUpdate('recording', jid).catch(() => {});
@@ -11352,6 +11467,11 @@ async function processCommand(message) {
     return;
   }
 
+  if (!isGroupJid(jid) && (command === 'aud' || command === 'audio')) {
+    await handleAudioToggle(jid, message, args);
+    return;
+  }
+
   if (isGroupJid(jid)) {
     const handled = await handleGroupCommand(jid, message, sender, command, args);
     if (handled) return;
@@ -11843,6 +11963,11 @@ async function startBot() {
     const rawSend = socket.sendMessage.bind(socket);
 
     socket.sendMessage = async (jid, content, options) => {
+      if (content && typeof content === 'object' && content.audio && content.ptt && (await isAudioOff(jid))) {
+        logger.info({ jid }, 'Vocal bloqué : audio coupé (Xaud off).');
+        return undefined;
+      }
+
       await applyFirewallDelay(socket, jid, content);
 
       // L'identifiant est choisi AVANT l'envoi : le bot reconnaît ainsi ses propres messages (vocaux compris)
@@ -11856,10 +11981,13 @@ async function startBot() {
       } catch {}
 
       if (content && typeof content === 'object') {
-        const next = { ...content };
+        const { __raw, ...rest } = content;
+        const next = { ...rest };
 
-        if (typeof next.text === 'string') next.text = styleText(next.text);
-        if (typeof next.caption === 'string') next.caption = styleText(next.caption);
+        if (!__raw) {
+          if (typeof next.text === 'string') next.text = styleText(next.text);
+          if (typeof next.caption === 'string') next.caption = styleText(next.caption);
+        }
 
         return rawSend(jid, next, sendOptions);
       }
