@@ -1672,13 +1672,17 @@ async function fetchVerifiedFacts(query = '') {
 
 // Pseudo WhatsApp ACTUEL de chaque personne : mis à jour à chaque message et à chaque changement de contact
 const waNameCache = new Map();
+const waNamePersisted = new Map();
 
-async function rememberWaName(jid, name) {
+// persist=false : mémoire seulement (liste de contacts reçue à la connexion : des centaines d'entrées,
+// on n'écrit jamais ça dans la base d'un coup). persist=true : un seul enregistrement par changement de pseudo.
+async function rememberWaName(jid, name, { persist = true } = {}) {
   const key = normalizeJid(jid);
   const clean = String(name || '').replace(/\s+/g, ' ').trim().slice(0, 60);
   if (!key || !clean) return;
-  if (waNameCache.get(key) === clean) return;
   waNameCache.set(key, clean);
+  if (!persist || waNamePersisted.get(key) === clean) return;
+  waNamePersisted.set(key, clean);
 
   try {
     await db.execute({
@@ -12152,9 +12156,9 @@ async function startBot() {
         for (const contact of contacts || []) {
           const name = contact?.notify || contact?.verifiedName || '';
           if (!name) continue;
-          if (contact.id) rememberWaName(contact.id, name).catch(() => {});
-          if (contact.phoneNumber) rememberWaName(contact.phoneNumber, name).catch(() => {});
-          if (contact.lid) rememberWaName(contact.lid, name).catch(() => {});
+          if (contact.id) rememberWaName(contact.id, name, { persist: false }).catch(() => {});
+          if (contact.phoneNumber) rememberWaName(contact.phoneNumber, name, { persist: false }).catch(() => {});
+          if (contact.lid) rememberWaName(contact.lid, name, { persist: false }).catch(() => {});
         }
       } catch {}
     };
