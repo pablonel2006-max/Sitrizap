@@ -1253,6 +1253,11 @@ function getMenu() {
 ├ ◈ 𝚇𝚒 (𝚜𝚝𝚒𝚌𝚔𝚎𝚛 ➜ 𝚒𝚖𝚊𝚐𝚎)
 ├ ◈ 𝚇𝚙𝚕𝚊𝚢
 ├ ◈ 𝚇𝚟𝚒𝚍𝚎𝚘
+├ ◈ 𝚇𝚜𝚌 (SoundCloud)
+├ ◈ 𝚇𝚝𝚒𝚔𝚝𝚘𝚔
+├ ◈ 𝚇𝚒𝚗𝚜𝚝𝚊
+├ ◈ 𝚇𝚛𝚎𝚖𝚒𝚗𝚒 (améliorer une photo)
+├ ◈ 𝚇𝚐𝚙𝚝 / 𝚇𝚍𝚎𝚎𝚙𝚜𝚎𝚎𝚔 / 𝚇𝚐𝚎𝚖𝚒𝚗𝚒
 ├ ◈ 𝚇𝚟𝚘𝚒𝚡 (𝚘𝚗/𝚘𝚏𝚏)
 │
 ╰━━━━━━━━━━━━━━━━━━━━━
@@ -1273,6 +1278,11 @@ function getMenu() {
 ╭─〔 𝟬𝟳 ⌬ 𝗖𝗢𝗡𝗧𝗥𝗢𝗟 〕
 │
 ├ ◈ 𝚇𝚔𝚒𝚌𝚔
+├ ◈ 𝚇𝚖𝚞𝚝𝚎 / 𝚇𝚞𝚗𝚖𝚞𝚝𝚎
+├ ◈ 𝚇𝚊𝚗𝚝𝚒𝚕𝚒𝚗𝚔 𝚘𝚗|𝚔𝚒𝚌𝚔|𝚘𝚏𝚏
+├ ◈ 𝚇𝚊𝚗𝚝𝚒𝚜𝚙𝚊𝚖 𝚘𝚗|𝚘𝚏𝚏
+├ ◈ 𝚇𝚠𝚎𝚕𝚌𝚘𝚖𝚎 𝚘𝚗|𝚘𝚏𝚏
+├ ◈ 𝚇𝚐𝚘𝚘𝚍𝚋𝚢𝚎 𝚘𝚗|𝚘𝚏𝚏
 ├ ◈ 𝚇𝚊𝚍𝚍
 ├ ◈ 𝚇𝚌𝚕𝚎𝚊𝚛
 ├ ◈ 𝚇𝚘𝚗
@@ -2361,11 +2371,402 @@ async function acquireTagCooldown(groupJid) {
 // 20. COMMANDES DE GROUPE
 // ------------------------------------------------------------
 
+// ------------------------------------------------------------
+// MODÉRATION DE GROUPE : Xmute, Xantilink, Xantispam, Xwelcome, Xgoodbye
+// ------------------------------------------------------------
+let groupFeatureTablesReady = false;
+const groupFeatureCache = new Map(); // groupJid -> { value, at }
+const groupMuteCache = new Map(); // groupJid -> { keys:Set, at }
+const spamTracker = new Map(); // groupJid|membre -> { times, blockedUntil }
+const moderationNoticeAt = new Map(); // groupJid -> dernier avertissement « je ne suis pas admin »
+const linkWarnAt = new Map(); // groupJid|membre -> dernier avertissement lien
+
+const GROUP_LINK_RE = /(?:https?:\/\/|www\.|chat\.whatsapp\.com\/|wa\.me\/|t\.me\/)\S+/i;
+
+function jidDigits(jid = '') {
+  return String(jid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+}
+
+async function ensureGroupFeatureTables() {
+  if (groupFeatureTablesReady) return;
+  await db.execute(
+    `CREATE TABLE IF NOT EXISTS group_features (
+       group_jid TEXT PRIMARY KEY,
+       antilink INTEGER NOT NULL DEFAULT 0,
+       antispam INTEGER NOT NULL DEFAULT 0,
+       welcome INTEGER NOT NULL DEFAULT 0,
+       goodbye INTEGER NOT NULL DEFAULT 0,
+       updated_at INTEGER NOT NULL DEFAULT 0
+     )`
+  );
+  await db.execute(
+    `CREATE TABLE IF NOT EXISTS group_mutes (
+       group_jid TEXT NOT NULL,
+       member_key TEXT NOT NULL,
+       created_at INTEGER NOT NULL DEFAULT 0,
+       PRIMARY KEY (group_jid, member_key)
+     )`
+  );
+  groupFeatureTablesReady = true;
+}
+
+async function getGroupFeatures(groupJid) {
+  const cached = groupFeatureCache.get(groupJid);
+  if (cached && Date.now() - cached.at < 60000) return cached.value;
+
+  const value = { antilink: 0, antispam: 0, welcome: 0, goodbye: 0 };
+  try {
+    await ensureGroupFeatureTables();
+    const res = await db.execute({
+      sql: `SELECT antilink, antispam, welcome, goodbye FROM group_features WHERE group_jid = ?`,
+      args: [groupJid]
+    });
+    const row = res.rows?.[0];
+    if (row) for (const key of Object.keys(value)) value[key] = Number(row[key] || 0);
+  } catch {}
+
+  groupFeatureCache.set(groupJid, { value, at: Date.now() });
+  return value;
+}
+
+async function setGroupFeature(groupJid, field, level) {
+  if (!['antilink', 'antispam', 'welcome', 'goodbye'].includes(field)) throw new Error('réglage inconnu');
+  await ensureGroupFeatureTables();
+  await db.execute({
+    sql: `INSERT INTO group_features (group_jid, ${field}, updated_at) VALUES (?, ?, ?)
+          ON CONFLICT(group_jid) DO UPDATE SET ${field} = excluded.${field}, updated_at = excluded.updated_at`,
+    args: [groupJid, level, Date.now()]
+  });
+  groupFeatureCache.delete(groupJid);
+}
+
+async function getGroupMutes(groupJid) {
+  const cached = groupMuteCache.get(groupJid);
+  if (cached && Date.now() - cached.at < 60000) return cached.keys;
+
+  const keys = new Set();
+  try {
+    await ensureGroupFeatureTables();
+    const res = await db.execute({ sql: `SELECT member_key FROM group_mutes WHERE group_jid = ?`, args: [groupJid] });
+    for (const row of res.rows || []) keys.add(String(row.member_key));
+  } catch {}
+
+  groupMuteCache.set(groupJid, { keys, at: Date.now() });
+  return keys;
+}
+
+async function setMuted(groupJid, memberKeys, muted) {
+  await ensureGroupFeatureTables();
+  for (const key of memberKeys) {
+    if (muted) {
+      await db.execute({
+        sql: `INSERT OR REPLACE INTO group_mutes (group_jid, member_key, created_at) VALUES (?, ?, ?)`,
+        args: [groupJid, key, Date.now()]
+      });
+    } else {
+      await db.execute({ sql: `DELETE FROM group_mutes WHERE group_jid = ? AND member_key = ?`, args: [groupJid, key] });
+    }
+  }
+  groupMuteCache.delete(groupJid);
+}
+
+function messageSenderDigits(message, sender) {
+  const key = message?.key || {};
+  return [...new Set([sender, key.participant, key.participantPn, key.participantAlt].map(jidDigits).filter(Boolean))];
+}
+
+// Antispam : 6 messages en 8 secondes = les messages du membre sont supprimés pendant 30 secondes
+function registerSpam(groupJid, memberKey) {
+  const now = Date.now();
+  const id = `${groupJid}|${memberKey}`;
+  const state = spamTracker.get(id) || { times: [], blockedUntil: 0 };
+
+  state.times = state.times.filter(t => now - t < 8000);
+  state.times.push(now);
+
+  let result = false;
+  if (now < state.blockedUntil) {
+    result = 'blocked';
+  } else if (state.times.length >= 6) {
+    state.blockedUntil = now + 30000;
+    result = 'trigger';
+  }
+
+  spamTracker.set(id, state);
+  if (spamTracker.size > 2000) spamTracker.delete(spamTracker.keys().next().value);
+  return result;
+}
+
+async function enforceGroupModeration(jid, message, sender, text) {
+  try {
+    if (!isGroupJid(jid) || message?.key?.fromMe || isOwnerMessage(message)) return false;
+
+    const [features, mutes] = await Promise.all([getGroupFeatures(jid), getGroupMutes(jid)]);
+    if (!features.antilink && !features.antispam && !mutes.size) return false;
+
+    const ids = messageSenderDigits(message, sender);
+    const muted = ids.some(digits => mutes.has(digits));
+    const hasLink = Boolean(features.antilink) && GROUP_LINK_RE.test(String(text || ''));
+    const spam = features.antispam && ids[0] ? registerSpam(jid, ids[0]) : false;
+
+    if (!muted && !hasLink && !spam) return false;
+
+    const metadata = await getGroupMetadata(jid);
+    const member = findGroupParticipant(metadata, sender);
+    if (member?.admin) return false; // les administrateurs ne sont jamais modérés
+
+    if (!isBotGroupAdmin(metadata)) {
+      const last = moderationNoticeAt.get(jid) || 0;
+      if (Date.now() - last > 30 * 60 * 1000) {
+        moderationNoticeAt.set(jid, Date.now());
+        await sock.sendMessage(jid, {
+          text: '⚠️ Je ne peux pas modérer ce groupe (suppression de messages, expulsion) tant que je ne suis pas administrateur.'
+        });
+      }
+      return false;
+    }
+
+    await sock.sendMessage(jid, { delete: message.key });
+    if (muted) return true; // silence total pour un membre muet
+
+    const memberId = member?.id || member?.jid || sender;
+    const mentionToken = `@${jidDigits(memberId)}`;
+
+    if (hasLink) {
+      if (features.antilink === 2) {
+        try {
+          await sock.groupParticipantsUpdate(jid, [memberId], 'remove');
+          await sock.sendMessage(jid, { text: `🚫 ${mentionToken} a été expulsé : les liens sont interdits ici.`, mentions: [memberId] });
+        } catch (error) {
+          logger.warn({ error: error?.message }, 'Antilink : expulsion impossible.');
+        }
+      } else {
+        const warnKey = `${jid}|${ids[0]}`;
+        if (Date.now() - (linkWarnAt.get(warnKey) || 0) > 30000) {
+          linkWarnAt.set(warnKey, Date.now());
+          await sock.sendMessage(jid, { text: `⚠️ ${mentionToken}, les liens sont interdits dans ce groupe.`, mentions: [memberId] });
+        }
+      }
+    } else if (spam === 'trigger') {
+      await sock.sendMessage(jid, {
+        text: `⚠️ ${mentionToken}, pas de spam : tes messages sont bloqués pendant 30 secondes.`,
+        mentions: [memberId]
+      });
+    }
+
+    return true;
+  } catch (error) {
+    logger.warn({ error: error?.message }, 'Modération de groupe : échec.');
+    return false;
+  }
+}
+
+// Bienvenue / au revoir quand quelqu'un rejoint ou quitte le groupe
+async function handleGroupParticipantsUpdate(event) {
+  try {
+    const groupJid = event?.id;
+    if (!isGroupJid(groupJid) || !['add', 'remove'].includes(event?.action)) return;
+
+    const features = await getGroupFeatures(groupJid);
+    const welcome = event.action === 'add' && features.welcome;
+    const goodbye = event.action === 'remove' && features.goodbye;
+    if (!welcome && !goodbye) return;
+
+    const ids = (event.participants || [])
+      .map(item => (typeof item === 'string' ? item : item?.id || item?.jid || ''))
+      .filter(Boolean)
+      .filter(id => !isBotParticipant(id));
+    if (!ids.length) return;
+
+    let meta = null;
+    try {
+      meta = await sock.groupMetadata(groupJid);
+    } catch {}
+
+    const groupName = meta?.subject || 'le groupe';
+    const count = meta?.participants?.length || 0;
+    const tokens = ids.map(id => `@${jidDigits(id)}`).join(' ');
+
+    const text = welcome
+      ? `👋 Bienvenue ${tokens} dans *${groupName}* !\n${count ? `Nous sommes maintenant ${count} membres. ` : ''}Présente-toi et respecte les règles du groupe.${getFestiveSeason() ? '\n🎄 Joyeuses fêtes à toi !' : ''}`
+      : `👋 ${tokens} a quitté *${groupName}*. Bonne continuation !`;
+
+    await sock.sendMessage(groupJid, { text, mentions: ids });
+  } catch (error) {
+    logger.warn({ error: error?.message }, 'Bienvenue / au revoir : échec.');
+  }
+}
+
+// ------------------------------------------------------------
+// XREMINI : amélioration d'une photo (agrandissement x2, netteté, débruitage léger)
+// ------------------------------------------------------------
+async function handleReminiCommand(jid, message) {
+  let media = null;
+  try {
+    media = await downloadTargetMediaBuffer(message, 'image');
+  } catch (error) {
+    logger.warn({ error: error?.message }, 'Xremini : image illisible.');
+  }
+
+  if (!media?.buffer) {
+    await sendReply(jid, '✨ Réponds à une photo avec Xremini, ou envoie la photo avec Xremini en légende.', message);
+    return;
+  }
+
+  let ffmpegPath = null;
+  try {
+    const ffmpegStatic = await import('ffmpeg-static');
+    ffmpegPath = ffmpegStatic.default || null;
+  } catch {}
+
+  if (!ffmpegPath) {
+    await sendReply(jid, '⚠️ Xremini est indisponible : le module de traitement d’image (ffmpeg) est absent du serveur.', message);
+    return;
+  }
+
+  await sendReply(jid, '✨ Amélioration de la photo en cours...', message);
+
+  const dir = path.join(os.tmpdir(), 'sitri-nel-remini');
+  fs.mkdirSync(dir, { recursive: true });
+  const base = `remini_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const input = path.join(dir, `${base}_in`);
+  const output = path.join(dir, `${base}_out.jpg`);
+
+  try {
+    fs.writeFileSync(input, media.buffer);
+
+    const filters = [
+      'scale=w=min(iw\\,1280):h=-2:flags=lanczos',
+      'hqdn3d=1.5:1.5:5:5',
+      'scale=iw*2:ih*2:flags=lanczos',
+      'unsharp=5:5:1.1:5:5:0.0',
+      'eq=contrast=1.05:saturation=1.08'
+    ].join(',');
+
+    await runBinary(ffmpegPath, ['-y', '-i', input, '-frames:v', '1', '-vf', filters, '-q:v', '2', output], {
+      timeout: 60000
+    });
+
+    const out = fs.readFileSync(output);
+    if (!out.length || out.length > CONFIG.maxMediaBytes) {
+      await sendReply(jid, '⚠️ La photo améliorée est trop lourde pour WhatsApp. Essaie avec une image plus petite.', message);
+      return;
+    }
+
+    await sock.sendMessage(
+      jid,
+      { image: out, caption: `✨ Photo améliorée (agrandie x2, plus nette)\n\n${SIGNATURE}` },
+      { quoted: message }
+    );
+  } catch (error) {
+    logger.warn({ error: error?.message }, 'Xremini : échec du traitement.');
+    await sendReply(jid, '⚠️ Je n’ai pas pu traiter cette image (format non pris en charge ?).', message);
+  } finally {
+    for (const file of [input, output]) {
+      try {
+        fs.unlinkSync(file);
+      } catch {}
+    }
+  }
+}
+
+// ------------------------------------------------------------
+// XGPT / XDEEPSEEK / XGEMINI : autres modèles d'IA (les noms indiquent le vrai modèle utilisé)
+// ------------------------------------------------------------
+async function askOpenRouterDeepseek(system, question) {
+  if (!CONFIG.openrouterKey) throw new Error('clé OpenRouter absente');
+
+  const models = (await listOpenRouterTextModels()).filter(id => /deepseek/i.test(id)).slice(0, 3);
+  if (!models.length) throw new Error('aucun modèle DeepSeek gratuit disponible pour le moment');
+
+  let lastError = null;
+  for (const model of models) {
+    try {
+      const res = await axios.post(
+        'https://openrouter.ai/api/v1/chat/completions',
+        {
+          model,
+          messages: [
+            { role: 'system', content: system },
+            { role: 'user', content: question }
+          ],
+          temperature: 0.5,
+          max_tokens: 900
+        },
+        {
+          headers: { Authorization: `Bearer ${CONFIG.openrouterKey}`, 'Content-Type': 'application/json', 'X-Title': 'Sitri-Nel' },
+          timeout: 90000
+        }
+      );
+      if (res.data?.error) throw new Error(String(res.data.error.message || 'erreur OpenRouter'));
+      const out = String(res.data?.choices?.[0]?.message?.content || '')
+        .replace(/<think>[\s\S]*?<\/think>/gi, '')
+        .trim();
+      if (out) return { text: out, model };
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError || new Error('DeepSeek indisponible');
+}
+
+async function handleModelCommand(jid, message, command, args) {
+  const question = String(args || '').trim() || getQuotedText(message);
+  const names = { gpt: 'GPT-OSS', deepseek: 'DeepSeek', gemini: 'Gemini' };
+
+  if (!question) {
+    await sendReply(jid, `🤖 Utilisation : X${command} ta question  (ou réponds à un message avec X${command})`, message);
+    return;
+  }
+
+  const system =
+    `Tu réponds dans la langue de la question (français par défaut), de façon claire et concise, ` +
+    `en moins de 1500 caractères, pour une lecture sur téléphone. Nous sommes le ${getBeninClockText()} (heure du Bénin).`;
+
+  try {
+    let answer = '';
+    let label = names[command];
+
+    if (command === 'gpt') {
+      if (!CONFIG.groqKey) throw new Error('clé Groq absente');
+      answer = await groqChat(
+        [
+          { role: 'system', content: system },
+          { role: 'user', content: question }
+        ],
+        { model: 'openai/gpt-oss-120b', maxTokens: 900, temperature: 0.5 }
+      );
+      label = `GPT-OSS (${CONFIG.groqModel}, modèle ouvert d'OpenAI via Groq)`;
+    } else if (command === 'deepseek') {
+      const result = await askOpenRouterDeepseek(system, question);
+      answer = result.text;
+      label = `DeepSeek (${result.model}, via OpenRouter)`;
+    } else {
+      if (!CONFIG.geminiKey) throw new Error('clé Gemini absente');
+      answer = await geminiGenerate([{ text: `${system}\n\nQuestion : ${question}` }], {
+        json: false,
+        maxTokens: 900,
+        temperature: 0.5
+      });
+      label = `Gemini (${lastGeminiModel || 'Google'})`;
+    }
+
+    await sendReply(jid, `🤖 ${label}\n\n${String(answer).slice(0, 3500)}\n\n${SIGNATURE}`, message);
+  } catch (error) {
+    logger.warn({ error: describeApiError(error), command }, 'Modèle IA indisponible.');
+    await sendReply(
+      jid,
+      `⚠️ ${names[command]} est indisponible pour le moment (${describeApiError(error)}).\nEssaie une autre commande : Xgpt, Xdeepseek ou Xgemini.`,
+      message
+    );
+  }
+}
+
 async function handleGroupCommand(jid, message, sender, command, args) {
   if (!isGroupJid(jid)) return false;
 
   const groupCommands = [
-    'onlyadmin', 'xonlyadmin', 'aud', 'audio', 'tag', 'tagall', 'htag', 'hidetag',
+    'onlyadmin', 'xonlyadmin', 'aud', 'audio', 'mute', 'unmute', 'antilink', 'antispam', 'welcome', 'goodbye', 'tag', 'tagall', 'htag', 'hidetag',
     'kick', 'add', 'annonce', 'clear'
   ];
 
@@ -2420,6 +2821,98 @@ async function handleGroupCommand(jid, message, sender, command, args) {
     return true;
   }
 
+  if (command === 'mute' || command === 'unmute') {
+    if (!senderIsAdmin) {
+      await sendReply(jid, '⛔ Cette commande est réservée au propriétaire et aux administrateurs.', message);
+      return true;
+    }
+
+    const rawTarget = getKickTargetJid(message, args);
+    if (!rawTarget) {
+      await sendReply(jid, `Réponds au message de la personne, mentionne-la (@) ou écris son numéro : X${command} 229XXXXXXXXXX`, message);
+      return true;
+    }
+
+    const resolved = await resolvePhoneJid(rawTarget, jid);
+    const member = findGroupParticipant(metadata, rawTarget) || findGroupParticipant(metadata, resolved);
+
+    if (command === 'mute') {
+      const memberId = member?.id || member?.jid || rawTarget;
+      if (isBotParticipant(memberId) || isOwner(memberId) || isOwner(member?.phoneNumber || '') || member?.admin) {
+        await sendReply(jid, '⛔ Impossible de rendre muet le propriétaire, le bot ou un administrateur.', message);
+        return true;
+      }
+    }
+
+    const keys = [
+      ...new Set(
+        [rawTarget, resolved, member?.id, member?.jid, member?.lid, member?.phoneNumber].map(jidDigits).filter(Boolean)
+      )
+    ];
+    if (!keys.length) {
+      await sendReply(jid, 'Je n’arrive pas à identifier cette personne.', message);
+      return true;
+    }
+
+    await setMuted(jid, keys, command === 'mute');
+    const label = member ? participantLabel(member) : `+${keys[0]}`;
+
+    await sendReply(
+      jid,
+      command === 'mute'
+        ? `🔇 ${label} est réduit au silence : ses messages seront supprimés.` +
+            (isBotGroupAdmin(metadata) ? '' : '\n⚠️ Je dois être administrateur du groupe pour supprimer ses messages.')
+        : `🔊 ${label} peut de nouveau écrire dans le groupe.`,
+      message
+    );
+    return true;
+  }
+
+  if (['antilink', 'antispam', 'welcome', 'goodbye'].includes(command)) {
+    if (!senderIsAdmin) {
+      await sendReply(jid, '⛔ Cette commande est réservée au propriétaire et aux administrateurs.', message);
+      return true;
+    }
+
+    const value = String(args || '').trim().toLowerCase();
+    const allowed = command === 'antilink' ? ['on', 'kick', 'off'] : ['on', 'off'];
+    const features = await getGroupFeatures(jid);
+
+    if (!allowed.includes(value)) {
+      const state = features[command] === 2 ? 'actif (expulsion)' : features[command] ? 'actif' : 'désactivé';
+      await sendReply(jid, `⚙️ X${command} : ${state}\nUtilisation : X${command} ${allowed.join(' / ')}`, message);
+      return true;
+    }
+
+    const level = value === 'off' ? 0 : value === 'kick' ? 2 : 1;
+    try {
+      await setGroupFeature(jid, command, level);
+    } catch (error) {
+      logger.error({ err: error }, `X${command} : réglage impossible.`);
+      await sendReply(jid, '⚠️ Je n’ai pas réussi à enregistrer ce réglage. Réessaie dans un instant.', message);
+      return true;
+    }
+
+    const texts = {
+      antilink: [
+        '🔗 Antilink désactivé.',
+        '🔗 Antilink activé : les liens postés par les membres seront supprimés avec un avertissement.',
+        '🔗 Antilink activé en mode expulsion : lien posté = message supprimé et membre expulsé.'
+      ],
+      antispam: ['🛡️ Antispam désactivé.', '🛡️ Antispam activé : 6 messages en 8 secondes = messages supprimés pendant 30 secondes.'],
+      welcome: ['👋 Message de bienvenue désactivé.', '👋 Message de bienvenue activé.'],
+      goodbye: ['👋 Message d’au revoir désactivé.', '👋 Message d’au revoir activé.']
+    };
+
+    const needsAdmin = ['antilink', 'antispam'].includes(command) && level > 0 && !isBotGroupAdmin(metadata);
+    await sendReply(
+      jid,
+      texts[command][level] + (needsAdmin ? '\n⚠️ Je dois être administrateur du groupe pour supprimer des messages.' : ''),
+      message
+    );
+    return true;
+  }
+
   // XTAG : mention discrète de tous les membres.
   // Chaque membre reçoit la notification « on t'a mentionné », mais la liste des @ n'apparaît pas :
   // dans le groupe on voit seulement « xtag » (ou le texte donné après la commande).
@@ -2470,21 +2963,44 @@ async function handleGroupCommand(jid, message, sender, command, args) {
         }
       : {};
 
-    // Réaction 🧑‍🧑‍🧒 sous la commande (👥 si WhatsApp refuse cet émoji)
-    if (!(await reactToMessage(jid, message, '🧑‍🧑‍🧒'))) {
+    // Réaction 🛜 sous la commande (👥 si WhatsApp refuse cet émoji)
+    if (!(await reactToMessage(jid, message, '🛜'))) {
       await reactToMessage(jid, message, '👥');
     }
 
-    try {
-      // Vraies mentions, invisibles : le texte visible reste « xtag » ; la liste des @ est repliée
-      // derrière « Lire la suite » (WhatsApp n'envoie la notification de mention que si les @ sont dans le texte).
-      // XTAG_MODE=pure : mentions 100 % cachées, sans liste du tout (si ton WhatsApp les notifie ainsi).
-      const pureMode = cleanEnv(process.env.XTAG_MODE) === 'pure';
-      const readMore = String.fromCharCode(8206).repeat(4001);
-      const tokens = mentions.map(participant => `@${normalizeNumber(participant)}`).join(' ');
-      const finalText = pureMode ? bodyText : `${bodyText}${readMore}\n${tokens}`;
+    // Modes (variable XTAG_MODE) :
+    //  - send (défaut) : un nouveau message avec les mentions cachées, sans liste de @.
+    //  - edit : GHOST MENTION. Ton message « xtag » est modifié pour contenir les mentions cachées
+    //    (aucun message en plus, mais à vérifier : la notification n'est pas garantie).
+    //  - fold : nouveau message, liste des @ repliée derrière « Lire la suite ».
+    const rawMode = cleanEnv(process.env.XTAG_MODE).toLowerCase();
+    const mode = rawMode === 'fold' ? 'fold' : rawMode === 'edit' ? 'edit' : 'send';
+    const ghostEdit = mode === 'edit' && !repostsQuotedText && Boolean(message?.key?.fromMe);
 
-      await sock.sendMessage(jid, { text: finalText, mentions, __raw: true }, sendOptions);
+    try {
+      let done = false;
+
+      if (ghostEdit) {
+        try {
+          await sock.sendMessage(jid, {
+            text: extractText(message) || 'xtag',
+            mentions,
+            edit: message.key,
+            __raw: true
+          });
+          done = true;
+        } catch (error) {
+          logger.warn({ error: error?.message }, 'Xtag : modification impossible, envoi d’un message à la place.');
+        }
+      }
+
+      if (!done) {
+        const readMore = String.fromCharCode(8206).repeat(4001);
+        const tokens = mentions.map(participant => `@${normalizeNumber(participant)}`).join(' ');
+        const finalText = mode === 'fold' ? `${bodyText}${readMore}\n${tokens}` : bodyText;
+
+        await sock.sendMessage(jid, { text: finalText, mentions, __raw: true }, sendOptions);
+      }
     } catch (error) {
       logger.error({ err: error }, 'Échec de la mention collective.');
       await sendReply(jid, 'La mention collective a échoué. Vérifie les permissions du groupe.', message);
@@ -3325,56 +3841,151 @@ function ensureRankerFont(fontB64) {
   return target;
 }
 
+// ---------------------------------------------------------------
+// CARTE PROFIL / RANK : design « verre dépoli » + animations
+// ---------------------------------------------------------------
+function hexToRgb(hex) {
+  const h = String(hex).replace('#', '');
+  const full = h.length === 3 ? h.split('').map(c => c + c).join('') : h;
+  const n = parseInt(full, 16);
+  return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+}
+
+function mixHex(hex, other, amount) {
+  const a = hexToRgb(hex);
+  const b = hexToRgb(other);
+  const mix = (x, y) => Math.round(x + (y - x) * amount);
+  return `#${[mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b)].map(v => v.toString(16).padStart(2, '0')).join('')}`;
+}
+
+// Géométrie commune à la carte statique et à l'animation
+const CARD_LAYOUT = {
+  avatar: { cx: 253, cy: 255, r: 138 },
+  badge: { cx: 253, cy: 440, w: 236, h: 58 },
+  tileY: 316,
+  tileH: 136,
+  tileW: 206,
+  tileXs: [526, 756, 986],
+  bar: { x: 530, y: 520, w: 658, h: 18 },
+  overlay: { x: 520, y: 360, w: 690, h: 300 }
+};
+
+function cardIcon(name, x, y, size, color) {
+  const paths = {
+    zap: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
+    shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
+    coin: '<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/>',
+    star: '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>'
+  };
+  return `<g transform="translate(${x} ${y}) scale(${(size / 24).toFixed(3)})" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${paths[name]}</g>`;
+}
+
+function makeCardText(sharpFn, fontfile) {
+  return async (markup, { size = 24, color = '#FFFFFF', left = 0, top = 0, centerX, centerY, rightX, width, spacing = 0, alpha } = {}) => {
+    const attrs = [`foreground="${color}"`];
+    if (spacing) attrs.push(`letter_spacing="${Math.round(spacing * 1024)}"`);
+    if (alpha) attrs.push(`alpha="${alpha}"`);
+    const { data: buf, info } = await sharpFn({
+      text: { text: `<span ${attrs.join(' ')}>${markup}</span>`, font: `SitriTektur ${size}`, fontfile, rgba: true, dpi: 72, ...(width ? { width } : {}) }
+    }).png().toBuffer({ resolveWithObject: true });
+    let x = left;
+    let y = top;
+    if (centerX !== undefined) x = Math.round(centerX - info.width / 2);
+    if (centerY !== undefined) y = Math.round(centerY - info.height / 2);
+    if (rightX !== undefined) x = Math.round(rightX - info.width);
+    return { input: buf, left: Math.max(0, x), top: Math.max(0, y), info };
+  };
+}
+
 async function renderRankerCard(data, sharpFn, fontB64) {
   const W = 1280;
   const H = 720;
+  const L = CARD_LAYOUT;
   const fontfile = ensureRankerFont(fontB64);
   const rankClean = String(data.rankLabel || 'Rang E').replace(/[^A-Za-z0-9 ]/g, '').trim();
   const tier = RANKER_TIERS.find(t => t.name.toLowerCase() === rankClean.toLowerCase() || t.letter.toLowerCase() === rankClean.toLowerCase()) || RANKER_TIERS[RANKER_TIERS.length - 1];
+  const accent = tier.color;
+  const accentSoft = mixHex(accent, '#FFFFFF', 0.45);
+  const accentDeep = mixHex(accent, '#000000', 0.55);
   const username = cardSafeText(data.username, 'Joueur', 26).toUpperCase();
   const country = data.country || { iso: 'UN', name: 'Pays inconnu' };
   const modeLabel = data.mode === 'rank' ? 'XRANK' : data.mode === 'xp' ? 'XP PROFILE' : 'XPROFIL';
+  const tileColors = [accentSoft, '#38BDF8', '#FBBF24'];
+  const tileIcons = ['shield', 'zap', 'coin'];
+
+  const tiles = L.tileXs.map((x, i) => `
+    <rect x="${x}" y="${L.tileY}" width="${L.tileW}" height="${L.tileH}" rx="22" fill="url(#glass)" stroke="#FFFFFF" stroke-opacity=".10"/>
+    <rect x="${x}" y="${L.tileY}" width="${L.tileW}" height="${L.tileH}" rx="22" fill="none" stroke="${tileColors[i]}" stroke-opacity=".38" stroke-width="1.4"/>
+    <path d="M${x + 24} ${L.tileY + 1}H${x + L.tileW - 24}" stroke="${tileColors[i]}" stroke-opacity=".9" stroke-width="2" stroke-linecap="round"/>
+    <circle cx="${x + L.tileW - 30}" cy="${L.tileY + L.tileH - 26}" r="46" fill="url(#tileGlow${i})"/>
+    ${cardIcon(tileIcons[i], x + 20, L.tileY + 16, 22, tileColors[i])}`).join('');
+
+  const tileGradients = tileColors.map((c, i) =>
+    `<radialGradient id="tileGlow${i}"><stop offset="0" stop-color="${c}" stop-opacity=".11"/><stop offset="1" stop-color="${c}" stop-opacity="0"/></radialGradient>`).join('');
+
+  const a = L.avatar;
+  const b = L.badge;
   const svg = `
 <svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#030712"/><stop offset=".48" stop-color="#0A1732"/><stop offset="1" stop-color="#080B1C"/></linearGradient>
-    <linearGradient id="cyan" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#38BDF8"/><stop offset="1" stop-color="#2563EB"/></linearGradient>
-    <linearGradient id="purple" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#C084FC"/><stop offset="1" stop-color="#7C3AED"/></linearGradient>
-    <linearGradient id="bar" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#38BDF8"/><stop offset="1" stop-color="#A78BFA"/></linearGradient>
-    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M40 0H0V40" fill="none" stroke="#38BDF8" stroke-opacity=".065" stroke-width="1"/></pattern>
-    <radialGradient id="glow"><stop offset="0" stop-color="#2563EB" stop-opacity=".25"/><stop offset="1" stop-color="#2563EB" stop-opacity="0"/></radialGradient>
-    <filter id="softGlow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="12"/></filter>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#04060E"/><stop offset=".55" stop-color="#0B1124"/><stop offset="1" stop-color="#060814"/></linearGradient>
+    <radialGradient id="auroraA"><stop offset="0" stop-color="${accent}" stop-opacity=".34"/><stop offset="1" stop-color="${accent}" stop-opacity="0"/></radialGradient>
+    <radialGradient id="auroraB"><stop offset="0" stop-color="#7C3AED" stop-opacity=".30"/><stop offset="1" stop-color="#7C3AED" stop-opacity="0"/></radialGradient>
+    <radialGradient id="auroraC"><stop offset="0" stop-color="#0EA5E9" stop-opacity=".20"/><stop offset="1" stop-color="#0EA5E9" stop-opacity="0"/></radialGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="${accentSoft}" stop-opacity=".95"/><stop offset=".5" stop-color="#FFFFFF" stop-opacity=".10"/><stop offset="1" stop-color="${accent}" stop-opacity=".6"/></linearGradient>
+    <linearGradient id="glass" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF" stop-opacity=".09"/><stop offset="1" stop-color="#FFFFFF" stop-opacity=".02"/></linearGradient>
+    <linearGradient id="ring" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="${accentSoft}"/><stop offset=".5" stop-color="${accent}"/><stop offset="1" stop-color="${accentDeep}"/></linearGradient>
+    <linearGradient id="badgeFill" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="${accentDeep}" stop-opacity=".95"/><stop offset="1" stop-color="#0B1226" stop-opacity=".95"/></linearGradient>
+    <linearGradient id="underline" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="${accentSoft}"/><stop offset="1" stop-color="${accent}" stop-opacity="0"/></linearGradient>
+    <linearGradient id="track" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0B1226"/><stop offset="1" stop-color="#131C36"/></linearGradient>
+    <radialGradient id="vig" cx=".5" cy=".5" r=".78"><stop offset=".62" stop-color="#000" stop-opacity="0"/><stop offset="1" stop-color="#000" stop-opacity=".6"/></radialGradient>
+    <pattern id="dots" width="26" height="26" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="#FFFFFF" fill-opacity=".055"/></pattern>
+    <filter id="blur18" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="18"/></filter>
+    ${tileGradients}
   </defs>
-  <rect width="1280" height="720" fill="url(#bg)"/>
-  <rect width="1280" height="720" fill="url(#grid)"/>
-  <circle cx="1040" cy="80" r="330" fill="url(#glow)"/>
-  <circle cx="170" cy="700" r="300" fill="url(#glow)"/>
-  <rect x="20" y="20" width="1240" height="680" rx="28" fill="none" stroke="#38BDF8" stroke-opacity=".55" stroke-width="2"/>
-  <path d="M20 100V48Q20 20 48 20H110M1260 100V48Q1260 20 1232 20H1170M20 620V672Q20 700 48 700H110M1260 620V672Q1260 700 1232 700H1170" fill="none" stroke="#7DD3FC" stroke-width="5" stroke-linecap="round"/>
-  <rect x="48" y="48" width="424" height="624" rx="24" fill="#0B1429" fill-opacity=".82" stroke="#38BDF8" stroke-opacity=".52" stroke-width="2"/>
-  <rect x="66" y="112" width="388" height="478" rx="22" fill="#111E36" stroke="#64748B" stroke-opacity=".45" stroke-width="2"/>
-  <rect x="510" y="48" width="722" height="624" rx="24" fill="#0B1429" fill-opacity=".55" stroke="#38BDF8" stroke-opacity=".24" stroke-width="1.5"/>
-  <path d="M540 96H1200" stroke="#38BDF8" stroke-opacity=".38" stroke-width="2"/>
-  <rect x="540" y="355" width="205" height="132" rx="16" fill="#101D35" stroke="#38BDF8" stroke-opacity=".5" stroke-width="2"/>
-  <rect x="765" y="355" width="205" height="132" rx="16" fill="#101D35" stroke="#38BDF8" stroke-opacity=".5" stroke-width="2"/>
-  <rect x="990" y="355" width="212" height="132" rx="16" fill="#101D35" stroke="#FBBF24" stroke-opacity=".42" stroke-width="2"/>
-  <rect x="540" y="558" width="662" height="30" rx="15" fill="#111C32" stroke="#38BDF8" stroke-opacity=".55" stroke-width="2"/>
-  <rect x="548" y="566" width="646" height="14" rx="7" fill="#1E293B"/>
-  <rect x="540" y="615" width="662" height="1.5" fill="#38BDF8" fill-opacity=".24"/>
-  <rect x="1008" y="118" width="194" height="82" rx="16" fill="#15162E" stroke="${tier.color}" stroke-width="2.5"/>
-  <rect x="1008" y="118" width="194" height="82" rx="16" fill="none" stroke="${tier.color}" stroke-opacity=".28" stroke-width="8"/>
+  <rect width="${W}" height="${H}" fill="url(#bg)"/>
+  <ellipse cx="250" cy="250" rx="400" ry="330" fill="url(#auroraA)"/>
+  <ellipse cx="1080" cy="90" rx="440" ry="250" fill="url(#auroraB)"/>
+  <ellipse cx="900" cy="720" rx="480" ry="230" fill="url(#auroraC)"/>
+  <rect width="${W}" height="${H}" fill="url(#dots)"/>
+  <rect width="${W}" height="${H}" fill="url(#vig)"/>
+  <rect x="14" y="14" width="1252" height="692" rx="32" fill="none" stroke="url(#edge)" stroke-width="1.6"/>
+
+  <rect x="48" y="48" width="410" height="624" rx="30" fill="url(#glass)" stroke="#FFFFFF" stroke-opacity=".10"/>
+  <rect x="48" y="48" width="410" height="624" rx="30" fill="none" stroke="url(#edge)" stroke-opacity=".55" stroke-width="1.4"/>
+  <rect x="486" y="48" width="746" height="624" rx="30" fill="url(#glass)" stroke="#FFFFFF" stroke-opacity=".10"/>
+  <rect x="486" y="48" width="746" height="624" rx="30" fill="none" stroke="url(#edge)" stroke-opacity=".38" stroke-width="1.4"/>
+
+  <circle cx="${a.cx}" cy="${a.cy}" r="${a.r + 20}" fill="${accent}" fill-opacity=".30" filter="url(#blur18)"/>
+  <circle cx="${a.cx}" cy="${a.cy}" r="${a.r + 12}" fill="none" stroke="url(#ring)" stroke-width="5"/>
+  <circle cx="${a.cx}" cy="${a.cy}" r="${a.r + 3}" fill="#0B1226"/>
+
+  <rect x="${b.cx - b.w / 2}" y="${b.cy - b.h / 2}" width="${b.w}" height="${b.h}" rx="${b.h / 2}" fill="url(#badgeFill)" stroke="${accent}" stroke-width="2"/>
+  ${cardIcon('star', b.cx - b.w / 2 + 22, b.cy - 13, 26, accentSoft)}
+
+  <path d="M526 106H1192" stroke="url(#underline)" stroke-opacity=".7" stroke-width="1.5"/>
+  <rect x="526" y="198" width="96" height="4" rx="2" fill="url(#underline)"/>
+  ${tiles}
+  <rect x="526" y="${L.bar.y - 4}" width="666" height="${L.bar.h + 8}" rx="13" fill="url(#track)" stroke="#FFFFFF" stroke-opacity=".12"/>
+  <path d="M526 568H1192" stroke="#FFFFFF" stroke-opacity=".10" stroke-width="1.2"/>
 </svg>`;
 
   const layers = [];
-  const photoW = 360;
-  const photoH = 430;
+  const text = makeCardText(sharpFn, fontfile);
+  const add = async (markup, opts) => {
+    const item = await text(markup, opts);
+    layers.push({ input: item.input, left: item.left, top: item.top });
+  };
+
+  // Photo de profil ronde
+  const d = a.r * 2;
   let avatarPng = null;
   if (data.avatarBuffer) {
     try {
-      const mask = Buffer.from(`<svg width="${photoW}" height="${photoH}"><rect x="0" y="0" width="${photoW}" height="${photoH}" rx="18" fill="#fff"/></svg>`);
+      const mask = Buffer.from(`<svg width="${d}" height="${d}"><circle cx="${a.r}" cy="${a.r}" r="${a.r}" fill="#fff"/></svg>`);
       avatarPng = await sharpFn(data.avatarBuffer)
         .rotate()
-        .resize(photoW, photoH, { fit: 'cover', position: 'attention' })
+        .resize(d, d, { fit: 'cover', position: 'attention' })
         .ensureAlpha()
         .composite([{ input: mask, blend: 'dest-in' }])
         .png()
@@ -3384,46 +3995,40 @@ async function renderRankerCard(data, sharpFn, fontB64) {
     }
   }
   if (!avatarPng) {
-    const placeholder = `<svg xmlns="http://www.w3.org/2000/svg" width="${photoW}" height="${photoH}"><defs><linearGradient id="p" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#164E8A"/><stop offset="1" stop-color="#581C87"/></linearGradient></defs><rect width="100%" height="100%" rx="18" fill="url(#p)"/><circle cx="180" cy="165" r="84" fill="#C4B5FD" fill-opacity=".18"/><path d="M58 430Q70 280 180 280Q290 280 302 430Z" fill="#C4B5FD" fill-opacity=".20"/></svg>`;
+    const placeholder = `<svg xmlns="http://www.w3.org/2000/svg" width="${d}" height="${d}"><defs><linearGradient id="p" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="${accentDeep}"/><stop offset="1" stop-color="#1E1B4B"/></linearGradient><clipPath id="c"><circle cx="${a.r}" cy="${a.r}" r="${a.r}"/></clipPath></defs><g clip-path="url(#c)"><rect width="${d}" height="${d}" fill="url(#p)"/><circle cx="${a.r}" cy="${a.r - 28}" r="52" fill="#FFFFFF" fill-opacity=".85"/><path d="M${a.r - 100} ${d}C${a.r - 100} ${a.r + 70} ${a.r - 55} ${a.r + 40} ${a.r} ${a.r + 40}S${a.r + 100} ${a.r + 70} ${a.r + 100} ${d}Z" fill="#FFFFFF" fill-opacity=".85"/></g></svg>`;
     avatarPng = await sharpFn(Buffer.from(placeholder)).png().toBuffer();
   }
-  layers.push({ input: avatarPng, left: 80, top: 136 });
+  layers.push({ input: avatarPng, left: a.cx - a.r, top: a.cy - a.r });
 
-  const flagPng = await sharpFn(Buffer.from(countryFlagSvg(country))).resize(174, 104).png().toBuffer();
-  layers.push({ input: flagPng, left: 548, top: 226 });
+  const flagPng = await sharpFn(Buffer.from(countryFlagSvg(country))).resize(124, 74).png().toBuffer();
+  layers.push({ input: flagPng, left: 526, top: 218 });
 
-  const text = async (markup, { size: px = 24, color = '#FFFFFF', left = 0, top = 0, centerX, centerY, rightX, width } = {}) => {
-    const span = `<span foreground="${color}">${markup}</span>`;
-    const { data: buf, info } = await sharpFn({
-      text: { text: span, font: `SitriTektur ${px}`, fontfile, rgba: true, dpi: 72, ...(width ? { width } : {}) }
-    }).png().toBuffer({ resolveWithObject: true });
-    let x = left;
-    let y = top;
-    if (centerX !== undefined) x = Math.round(centerX - info.width / 2);
-    if (centerY !== undefined) y = Math.round(centerY - info.height / 2);
-    if (rightX !== undefined) x = Math.round(rightX - info.width);
-    layers.push({ input: buf, left: Math.max(0, x), top: Math.max(0, y) });
-  };
+  // Grande lettre de rang en filigrane
+  await add(tier.letter, { size: 230, color: accent, alpha: '11%', centerX: a.cx, top: 478 });
 
-  await text('SITRI-NEL  /  MEMBER CARD', { size: 25, color: '#7DD3FC', left: 78, top: 70 });
-  await text('PHOTO DE PROFIL', { size: 17, color: '#94A3B8', left: 80, top: 592 });
-  await text(modeLabel, { size: 19, color: '#C084FC', rightX: 442, top: 592 });
-  await text('PLAYER STATISTICS', { size: 22, color: '#7DD3FC', left: 546, top: 66 });
-  await text(pangoEscape(username), { size: username.length > 21 ? 39 : username.length > 15 ? 46 : 54, color: '#F8FAFC', left: 548, top: 126, width: 445 });
-  await text('COUNTRY', { size: 16, color: '#94A3B8', left: 744, top: 224 });
-  await text(pangoEscape(String(country.name || 'Pays inconnu').toUpperCase()), { size: String(country.name || '').length > 18 ? 25 : 31, color: '#F8FAFC', left: 744, top: 254, width: 245 });
-  await text(country.dial ? `+${country.dial}` : 'INDICATIF NON DISPONIBLE', { size: 17, color: '#94A3B8', left: 744, top: 300 });
-  await text(`RANG ${tier.letter}`, { size: 31, color: tier.color, centerX: 1105, top: 132 });
+  await add('SITRI-NEL', { size: 22, color: accentSoft, left: 86, top: 70, spacing: 5 });
+  await add('MEMBER CARD', { size: 15, color: '#94A3B8', centerX: a.cx, top: 504, spacing: 5 });
+  await add(`RANG ${tier.letter}`, { size: 27, color: '#F8FAFC', centerX: b.cx + 16, centerY: b.cy, spacing: 3 });
 
-  await text('LEVEL', { size: 18, color: '#94A3B8', centerX: 642, top: 374 });
-  await text('XP TOTAL', { size: 18, color: '#94A3B8', centerX: 867, top: 374 });
-  await text('XCOINS', { size: 18, color: '#FBBF24', centerX: 1096, top: 374 });
-  await text('LEVEL PROGRESS', { size: 18, color: '#94A3B8', left: 542, top: 516 });
-  await text('RANK POSITION', { size: 18, color: '#94A3B8', left: 542, top: 632 });
-  await text('KAY≈DEN  •  SITRI-NEL', { size: 17, color: '#64748B', rightX: 1200, top: 632 });
+  await add('PLAYER STATISTICS', { size: 18, color: '#94A3B8', left: 526, top: 70, spacing: 4 });
+  await add(modeLabel, { size: 18, color: accentSoft, rightX: 1192, top: 70, spacing: 4 });
+  await add(pangoEscape(username), { size: username.length > 21 ? 40 : username.length > 15 ? 48 : 58, color: '#F8FAFC', left: 526, top: 120, width: 666 });
 
-  const png = await sharpFn(Buffer.from(svg)).composite(layers).png().toBuffer();
-  return png;
+  const countryName = String(country.name || 'Pays inconnu').toUpperCase();
+  await add('COUNTRY', { size: 14, color: '#94A3B8', left: 668, top: 218, spacing: 4 });
+  await add(pangoEscape(countryName), { size: countryName.length > 18 ? 24 : 30, color: '#F8FAFC', left: 668, top: 238, width: 520 });
+  await add(country.dial ? `+${country.dial}` : 'INDICATIF NON DISPONIBLE', { size: 16, color: '#94A3B8', left: 668, top: 275, spacing: 2 });
+
+  const labels = ['LEVEL', 'XP TOTAL', 'XCOINS'];
+  for (let i = 0; i < 3; i++) {
+    await add(labels[i], { size: 15, color: tileColors[i], left: L.tileXs[i] + 52, top: L.tileY + 17, spacing: 3 });
+  }
+
+  await add('LEVEL PROGRESS', { size: 16, color: '#94A3B8', left: 526, top: 482, spacing: 4 });
+  await add('RANK POSITION', { size: 15, color: '#94A3B8', left: 526, top: 578, spacing: 4 });
+  await add('KAY≈DEN  •  SITRI-NEL', { size: 16, color: '#64748B', rightX: 1192, top: 626, spacing: 1 });
+
+  return sharpFn(Buffer.from(svg)).composite(layers).png().toBuffer();
 }
 
 // Police Tektur (SIL OFL 1.1), réduite aux caractères latins et renommée pour un rendu identique partout
@@ -3469,11 +4074,11 @@ async function resolveProfileTarget(message, sender) {
 
 // Transforme la carte PNG en animation MP4 très fluide, sans audio ni texte externe.
 // WhatsApp ne prend pas en charge les calques animés dans une photo statique : MP4 est le format fiable.
+// Transforme la carte PNG en MP4 animé (sans son, sans texte ajouté par WhatsApp)
 async function animateProfileCardPng(pngBuffer, data) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sitri-ranker-'));
   const input = path.join(dir, 'card.png');
   const output = path.join(dir, 'card.mp4');
-  const overlayPattern = path.join(dir, 'stats_%03d.png');
   fs.writeFileSync(input, pngBuffer);
   let ffmpegBin = 'ffmpeg';
 
@@ -3483,107 +4088,138 @@ async function animateProfileCardPng(pngBuffer, data) {
 
     const sharpModule = await import('sharp');
     const sharpFn = sharpModule.default || sharpModule;
-    const fontPath = ensureRankerFont(RANKER_FONT_B64);
+    const fontfile = ensureRankerFont(RANKER_FONT_B64);
+    const L = CARD_LAYOUT;
+    const text = makeCardText(sharpFn, fontfile);
+
+    const rankClean = String(data.rankLabel || 'Rang E').replace(/[^A-Za-z0-9 ]/g, '').trim();
+    const tier = RANKER_TIERS.find(t => t.name.toLowerCase() === rankClean.toLowerCase() || t.letter.toLowerCase() === rankClean.toLowerCase()) || RANKER_TIERS[RANKER_TIERS.length - 1];
+    const accent = tier.color;
+    const accentSoft = mixHex(accent, '#FFFFFF', 0.45);
 
     const xp = Math.max(0, Math.floor(Number(data.xp) || 0));
     const coins = Math.max(0, Math.floor(Number(data.coins) || 0));
     const level = Math.max(1, Math.floor(Number(data.level) || 1));
     const position = Math.max(1, Math.floor(Number(data.position) || 1));
-    const totalUsers = Math.max(1, Math.floor(Number(data.totalUsers) || 1));
+    const totalUsers = Math.max(position, Math.floor(Number(data.totalUsers) || 1));
     const currentLevelXp = Math.max(0, Number(data.currentLevelXp) || 0);
     const nextLevelXp = Math.max(currentLevelXp + 1, Number(data.nextLevelXp) || 100);
     const levelXp = Math.max(1, nextLevelXp - currentLevelXp);
     const progressXp = Math.min(levelXp, Math.max(0, xp - currentLevelXp));
     const ratio = Math.min(1, Math.max(0, progressXp / levelXp));
 
-    // Les chiffres sont pré-rendus avec Sharp : aucune dépendance au filtre FFmpeg drawtext.
-    // 85 images à 30 i/s animent les valeurs pendant 2,8 s ; la dernière reste visible ensuite.
-    const frameCount = 85;
-    const renderCounter = async (value, fontSize, color) => {
-      const safe = String(value)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
-      return sharpFn({
-        text: {
-          text: `<span foreground="${color}">${safe}</span>`,
-          font: `SitriTektur ${fontSize}`,
-          fontfile: fontPath,
-          rgba: true,
-          dpi: 72
-        }
-      }).png().toBuffer({ resolveWithObject: true });
+    // --- Petits éléments lumineux, créés une seule fois ---
+    const sprite = async (name, svg) => {
+      const file = path.join(dir, name);
+      await sharpFn(Buffer.from(svg)).png().toFile(file);
+      return file;
     };
+    const a = L.avatar;
+    const b = L.badge;
+    const sparkleFile = await sprite('sparkle.png', `<svg xmlns="http://www.w3.org/2000/svg" width="44" height="44"><defs><radialGradient id="g"><stop offset="0" stop-color="#FFFFFF" stop-opacity=".95"/><stop offset=".35" stop-color="${accentSoft}" stop-opacity=".45"/><stop offset="1" stop-color="${accentSoft}" stop-opacity="0"/></radialGradient></defs><circle cx="22" cy="22" r="22" fill="url(#g)"/><path d="M22 3L25 19L41 22L25 25L22 41L19 25L3 22L19 19Z" fill="#FFFFFF" fill-opacity=".95"/></svg>`);
+    const shineFile = await sprite('shine.png', `<svg xmlns="http://www.w3.org/2000/svg" width="760" height="720"><defs><linearGradient id="s" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#FFFFFF" stop-opacity="0"/><stop offset=".5" stop-color="#FFFFFF" stop-opacity=".10"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/></linearGradient></defs><g transform="skewX(-20)"><rect x="330" y="0" width="230" height="720" fill="url(#s)"/></g></svg>`);
+    // Lueurs pulsées : image en niveaux de gris (la luminosité devient la transparence), moitié de la taille puis agrandie
+    const grayGlow = async (name, w, h, inner) => {
+      const file = path.join(dir, name);
+      await sharpFn(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}"><defs><filter id="b" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="6.5"/></filter></defs><rect width="${w}" height="${h}" fill="#000"/>${inner}</svg>`)).greyscale().png().toFile(file);
+      return file;
+    };
+    const ringGlowFile = await grayGlow('ringglow.png', 230, 230, `<circle cx="115" cy="115" r="${(a.r + 12) / 2}" fill="none" stroke="#FFF" stroke-width="8" filter="url(#b)"/>`);
+    const badgeGlowFile = await grayGlow('badgeglow.png', 165, 65, `<rect x="23" y="18" width="${b.w / 2}" height="${b.h / 2}" rx="${b.h / 4}" fill="none" stroke="#FFF" stroke-width="5" filter="url(#b)"/>`);
+    const tipFile = await sprite('tip.png', `<svg xmlns="http://www.w3.org/2000/svg" width="56" height="56"><defs><radialGradient id="g"><stop offset="0" stop-color="#FFFFFF" stop-opacity=".95"/><stop offset=".3" stop-color="${accentSoft}" stop-opacity=".6"/><stop offset="1" stop-color="${accentSoft}" stop-opacity="0"/></radialGradient></defs><circle cx="28" cy="28" r="28" fill="url(#g)"/></svg>`);
+    const barFile = await sprite('barfill.png', `<svg xmlns="http://www.w3.org/2000/svg" width="${L.bar.w}" height="${L.bar.h}"><defs><linearGradient id="f" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="${mixHex(accent, '#000000', 0.15)}"/><stop offset="1" stop-color="${accentSoft}"/></linearGradient><linearGradient id="gl" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF" stop-opacity=".45"/><stop offset=".5" stop-color="#FFFFFF" stop-opacity=".05"/><stop offset="1" stop-color="#000000" stop-opacity=".12"/></linearGradient></defs><rect width="${L.bar.w}" height="${L.bar.h}" rx="9" fill="url(#f)"/><rect width="${L.bar.w}" height="${L.bar.h}" rx="9" fill="url(#gl)"/></svg>`);
+
+    // --- Chiffres animés : 85 images, mouvement décéléré ---
+    const frameCount = 85;
+    const ease = t => 1 - Math.pow(1 - t, 3);
+    const O = L.overlay;
+    const valueSize = (value, base) => (String(value).length > 7 ? base - 19 : String(value).length > 5 ? base - 10 : base);
+
+    const suffix = await text(`/ ${totalUsers} JOUEUR${totalUsers > 1 ? 'S' : ''}`, { size: 18, color: '#64748B', left: 0, top: 0, spacing: 2 });
 
     for (let frame = 0; frame < frameCount; frame++) {
-      const amount = Math.min(1, frame / (frameCount - 1));
+      const amount = ease(Math.min(1, frame / (frameCount - 1)));
       const animatedXp = Math.round(xp * amount);
       const animatedCoins = Math.round(coins * amount);
-      const animatedLevel = Math.round(level * amount);
+      const animatedLevel = Math.max(1, Math.round(level * amount));
       const animatedLevelXp = Math.round(progressXp * amount);
-      const animatedPosition = Math.max(1, Math.round(position * amount));
+      const animatedPosition = Math.max(position, Math.round(totalUsers - (totalUsers - position) * amount));
 
-      const counters = [
-        { value: String(animatedLevel), centerX: 642, y: 414, size: 57, color: '#F8FAFC' },
-        { value: String(animatedXp), centerX: 867, y: 414, size: xp > 999999 ? 35 : xp > 9999 ? 43 : 54, color: '#38BDF8' },
-        { value: String(animatedCoins), centerX: 1096, y: 414, size: coins > 999999 ? 35 : coins > 9999 ? 43 : 54, color: '#FBBF24' },
-        { value: `XP ${animatedLevelXp} / ${levelXp}`, leftX: 542, y: 606, size: 21, color: '#E2E8F0' },
-        { value: `#${animatedPosition} / ${totalUsers}`, leftX: 700, y: 628, size: 28, color: '#C084FC' }
+      const items = await Promise.all([
+        text(String(animatedLevel), { size: valueSize(animatedLevel, 58), color: '#F8FAFC', centerX: L.tileXs[0] + L.tileW / 2, centerY: L.tileY + 84 }),
+        text(String(animatedXp), { size: valueSize(xp, 54), color: '#7DD3FC', centerX: L.tileXs[1] + L.tileW / 2, centerY: L.tileY + 84 }),
+        text(String(animatedCoins), { size: valueSize(coins, 54), color: '#FCD34D', centerX: L.tileXs[2] + L.tileW / 2, centerY: L.tileY + 84 }),
+        text(`${animatedLevelXp} / ${levelXp} XP`, { size: 18, color: '#E2E8F0', rightX: 1192, top: 478, spacing: 1 }),
+        text(`#${animatedPosition}`, { size: 44, color: accentSoft, left: 526, top: 600 })
+      ]);
+
+      const positionItem = items[4];
+      const suffixLeft = positionItem.left + positionItem.info.width + 16;
+      const suffixTop = positionItem.top + Math.round((positionItem.info.height - suffix.info.height) / 2) + 6;
+      const layers = [
+        ...items.map(item => ({ input: item.input, left: Math.max(0, item.left - O.x), top: Math.max(0, item.top - O.y) })),
+        { input: suffix.input, left: Math.max(0, suffixLeft - O.x), top: Math.max(0, suffixTop - O.y) }
       ];
-
-      const rendered = await Promise.all(
-        counters.map(item => renderCounter(item.value, item.size, item.color))
-      );
-      const layers = rendered.map(({ data: buffer, info }, index) => {
-        const item = counters[index];
-        const x = item.centerX !== undefined
-          ? Math.round(item.centerX - 530 - info.width / 2)
-          : Math.round(item.leftX - 530);
-        return {
-          input: buffer,
-          left: Math.max(0, x),
-          top: item.y - 350
-        };
-      });
-
       const framePath = path.join(dir, `stats_${String(frame).padStart(3, '0')}.png`);
-      await sharpFn({
-        create: {
-          width: 700,
-          height: 330,
-          channels: 4,
-          background: { r: 0, g: 0, b: 0, alpha: 0 }
-        }
-      }).composite(layers).png().toFile(framePath);
+      await sharpFn({ create: { width: O.w, height: O.h, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } })
+        .composite(layers).png().toFile(framePath);
     }
 
-    const filters = [
-      // Le masque alpha du flux couleur évolue image par image : la barre se remplit réellement.
-      `[2:v]format=rgba,geq=r=56:g=189:b=248:a='if(lt(X,646*${ratio.toFixed(6)}*min(T/2.8,1)),255,0)'[bar]`,
-      '[0:v][bar]overlay=x=548:y=566:shortest=1[card]',
-      '[1:v]format=rgba[stats]',
-      // La dernière image chiffrée reste affichée après la fin du comptage.
-      '[card][stats]overlay=x=530:y=350:eof_action=repeat:shortest=0[statsCard]',
-      [
-        '[statsCard]scale=1280:720:flags=lanczos',
-        'fade=t=in:st=0:d=0.45',
-        // Reflets lumineux qui traversent le fond à vitesse régulière.
-        "drawbox=x='mod(t*330,1500)-130':y=0:w=82:h=720:color=0x38bdf8@0.055:t=fill",
-        "drawbox=x='mod(t*250+520,1500)-130':y=0:w=30:h=720:color=0xc084fc@0.045:t=fill",
-        // Halo pulsé autour du badge de rang.
-        "drawbox=x='1005-4*sin(2*PI*t/1.35)':y='115-4*sin(2*PI*t/1.35)':w='200+8*sin(2*PI*t/1.35)':h='88+8*sin(2*PI*t/1.35)':color=0xc084fc@0.24:t=4",
-        'format=yuv420p[out]'
-      ].join(',')
-    ].join(';');
+    // --- Montage : barre qui se remplit, lueurs qui pulsent, reflet qui traverse, étincelles ---
+    const bar = L.bar;
+    const reveal = `(1-pow(1-min(t/2.8,1),3))`;
+    const revealG = `(1-pow(1-min(T/2.8,1),3))`;
+    const sparkles = [[60, 190, 0.0], [425, 160, 0.9], [472, 330, 1.8], [1215, 108, 2.7], [1150, 236, 3.6], [1112, 308, 4.5], [472, 540, 5.2], [1250, 430, 0.4]];
+    const sparkleSplit = sparkles.map((_, i) => `[sp${i}]`).join('');
+    const sparkleBranches = sparkles.map(([, , phase], i) =>
+      `[sp${i}]geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*max(0,sin(2*PI*(T/3+${(phase / 6).toFixed(3)})))'[tw${i}]`);
+
+    const accentHex = `0x${accent.replace('#', '')}`;
+    const loopIn = n => `[${n}:v]loop=loop=-1:size=1`;
+    const pulse = period => `(0.30+0.70*(0.5+0.5*sin(2*PI*T/${period})))`;
+
+    const chain = [];
+    chain.push(`${loopIn(0)},format=rgba[base]`);
+    chain.push(`[1:v]format=rgba[cnt]`);
+    chain.push(`${loopIn(2)},format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(lt(X,${bar.w}*${ratio.toFixed(6)}*${revealG}),alpha(X,Y),0)'[bar]`);
+    // Lueurs de l'anneau et du badge : transparence pulsée sur une image en gris, puis couleur ajoutée
+    chain.push(`${loopIn(3)},format=gray,geq=lum='lum(X,Y)*${pulse(2)}',scale=460:460:flags=bilinear[rga]`);
+    chain.push(`color=c=${accentHex}:s=460x460:r=30[rgc]`);
+    chain.push(`[rgc][rga]alphamerge[rg]`);
+    chain.push(`${loopIn(4)},format=gray,geq=lum='lum(X,Y)*${pulse(1.5)}',scale=330:130:flags=bilinear[bga]`);
+    chain.push(`color=c=${accentHex}:s=330x130:r=30[bgc]`);
+    chain.push(`[bgc][bga]alphamerge[bg]`);
+    chain.push(`${loopIn(5)},format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*(0.55+0.45*sin(2*PI*T/1))'[tip]`);
+    chain.push(`${loopIn(6)},format=rgba[shine]`);
+    chain.push(`${loopIn(7)},format=rgba,split=${sparkles.length}${sparkleSplit}`);
+    chain.push(...sparkleBranches);
+    chain.push(`[base][rg]overlay=x=${a.cx - 230}:y=${a.cy - 230}[v1]`);
+    chain.push(`[v1][bg]overlay=x=${b.cx - 165}:y=${b.cy - 65}[v2]`);
+    chain.push(`[v2][bar]overlay=x=${bar.x}:y=${bar.y}[v3]`);
+    chain.push(`[v3][cnt]overlay=x=${L.overlay.x}:y=${L.overlay.y}:eof_action=repeat[v4]`);
+    chain.push(`[v4][tip]overlay=x='${bar.x}+${bar.w}*${ratio.toFixed(6)}*${reveal}-28':y=${bar.y + bar.h / 2 - 28}[v5]`);
+    let last = 'v5';
+    sparkles.forEach(([x, y, phase], i) => {
+      chain.push(`[${last}][tw${i}]overlay=x=${x - 22}:y='${y - 22}-22*mod(t+${phase.toFixed(2)},6)/6'[s${i}]`);
+      last = `s${i}`;
+    });
+    chain.push(`[${last}][shine]overlay=x='-760+mod(t*340,2040)':y=0[v6]`);
+    chain.push(`[v6]fade=t=in:st=0:d=0.4,format=yuv420p[out]`);
 
     await runBinary(ffmpegBin, [
-      '-y', '-loop', '1', '-framerate', '30', '-i', input,
-      '-framerate', '30', '-start_number', '0', '-i', overlayPattern,
-      '-f', 'lavfi', '-i', 'color=c=black:s=646x14:r=30:d=6',
-      '-filter_complex', filters, '-map', '[out]', '-t', '6', '-r', '30', '-an',
-      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22',
+      '-y',
+      '-framerate', '30', '-i', input,
+      '-framerate', '30', '-start_number', '0', '-i', path.join(dir, 'stats_%03d.png'),
+      '-framerate', '30', '-i', barFile,
+      '-framerate', '30', '-i', ringGlowFile,
+      '-framerate', '30', '-i', badgeGlowFile,
+      '-framerate', '30', '-i', tipFile,
+      '-framerate', '30', '-i', shineFile,
+      '-framerate', '30', '-i', sparkleFile,
+      '-filter_complex', chain.join(';'), '-map', '[out]', '-t', '6', '-r', '30', '-an',
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21',
       '-pix_fmt', 'yuv420p', '-movflags', '+faststart', output
-    ], { timeout: 120000, maxBuffer: 12 * 1024 * 1024 });
+    ], { timeout: 120000, maxBuffer: 16 * 1024 * 1024 });
 
     const result = await fs.promises.readFile(output);
     if (!result.length) throw new Error('Le fichier MP4 généré est vide.');
@@ -3645,12 +4281,7 @@ async function sendVisualStatCard(jid, message, sender, command) {
         video: animatedBuffer,
         mimetype: 'video/mp4',
         fileName: 'Sitri-Nel-Card.mp4',
-        gifPlayback: false,
-        caption:
-          `👤 ${displayName}\n` +
-          `🌍 ${country?.name || 'Pays inconnu'}${country?.dial ? ` (+${country.dial})` : ''}\n` +
-          `⭐ ${xp} XP • Niveau ${level} • ${rankLabel}\n` +
-          `💠 ${coins} XCoins • 🏆 #${position}/${totalUsers}`
+        gifPlayback: true
       },
       { quoted: message }
     );
@@ -5572,6 +6203,352 @@ async function downloadAudioWithYtdlp(videoUrl, { soundcloud = false } = {}) {
   }
 }
 
+// ------------------------------------------------------------
+// XPLAY / XSC / XTIKTOK / XINSTA : morceau EXACT, plusieurs sources
+// ------------------------------------------------------------
+
+const PLAY_MIN_COVERAGE = 0.5; // au moins la moitié des mots de la demande doivent se retrouver (titre + artiste)
+const PLAY_UNWANTED_WORDS = [
+  'cover', 'reprise', 'remix', 'live', 'concert', 'karaoke', 'instrumental', 'slowed', 'reverb',
+  'sped up', 'speed up', 'nightcore', '8d', 'bass boosted', 'reaction', 'tutorial', 'lesson',
+  'mashup', 'parody', 'parodie', 'ringtone', 'sonnerie', 'full album', 'album complet', 'playlist',
+  'compilation', '1 hour', '10 hours', 'loop'
+];
+
+function parseClockDuration(text = '') {
+  const parts = String(text).trim().split(':').map(Number);
+  if (!parts.length || parts.some(n => Number.isNaN(n))) return 0;
+  return parts.reduce((total, n) => total * 60 + n, 0);
+}
+
+function decodeJsonText(value = '') {
+  try {
+    return JSON.parse(`"${value}"`);
+  } catch {
+    return String(value).replace(/\\u0026/g, '&').replace(/\\"/g, '"');
+  }
+}
+
+// Note un résultat par rapport à la demande : bonne correspondance, version originale, durée plausible
+function scorePlayCandidate(query, candidate) {
+  const queryTokens = significantTokens(query);
+  const hayText = `${candidate.title || ''} ${candidate.channel || ''}`;
+  const hayTokens = new Set(significantTokens(hayText));
+  const covered = queryTokens.filter(token => hayTokens.has(token)).length;
+  const coverage = queryTokens.length ? covered / queryTokens.length : 0;
+
+  const queryNorm = ` ${normalizeLoose(query)} `;
+  const titleNorm = ` ${normalizeLoose(candidate.title || '')} `;
+  const channelNorm = normalizeLoose(candidate.channel || '');
+  const hayNorm = normalizeLoose(hayText);
+
+  let score = coverage * 100;
+  if (queryNorm.trim() && hayNorm.includes(queryNorm.trim())) score += 20;
+
+  // Reprises, remix, live... écartés sauf si la personne les demande
+  for (const word of PLAY_UNWANTED_WORDS) {
+    const w = ` ${normalizeLoose(word)} `;
+    if (titleNorm.includes(w) && !queryNorm.includes(w)) score -= 45;
+  }
+
+  if (/official audio|audio officiel/.test(titleNorm)) score += 8;
+  if (/ topic$/.test(channelNorm)) score += 10;
+  if (/vevo/.test(channelNorm)) score += 5;
+  if (/official|officiel/.test(titleNorm)) score += 3;
+
+  const duration = Number(candidate.duration || 0);
+  if (duration) {
+    if (duration < 60) score -= 30;
+    else if (duration > 720) score -= 40;
+    else if (duration >= 90 && duration <= 540) score += 4;
+  }
+
+  return { score, coverage };
+}
+
+function rankPlayCandidates(query, list) {
+  const seen = new Set();
+  return (list || [])
+    .filter(item => item?.url && !seen.has(item.url) && seen.add(item.url))
+    .map((item, index) => {
+      const { score, coverage } = scorePlayCandidate(query, item);
+      return { ...item, coverage, score: score - index * 0.5 }; // à score égal, l'ordre de la plateforme est gardé
+    })
+    .sort((a, b) => b.score - a.score);
+}
+
+function firstUrlIn(text = '') {
+  return (String(text).match(/https?:\/\/[^\s<>"']+/i) || [''])[0];
+}
+
+function hostOfUrl(url = '') {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+async function searchYouTubeWithMeta(query) {
+  const clean = String(query || '').trim();
+  if (!clean) return [];
+
+  try {
+    const res = await axios.get('https://www.youtube.com/results', {
+      params: { search_query: clean },
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'Accept-Language': 'fr-FR,fr;q=0.9,en;q=0.8'
+      },
+      timeout: 8000
+    });
+    const html = String(res.data || '');
+    const items = [];
+
+    for (const chunk of html.split('"videoRenderer":{"videoId":"').slice(1)) {
+      const id = chunk.slice(0, 11);
+      if (!/^[A-Za-z0-9_-]{11}$/.test(id)) continue;
+
+      const title = (chunk.match(/"title":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"/) || [])[1];
+      if (!title) continue;
+
+      const channel = (chunk.match(/"ownerText":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"/) || [])[1] || '';
+      const length = (chunk.match(/"lengthText":\{[\s\S]{0,300}?"simpleText":"([\d:]+)"/) || [])[1] || '';
+
+      items.push({
+        title: decodeJsonText(title),
+        channel: decodeJsonText(channel),
+        duration: parseClockDuration(length),
+        url: `https://www.youtube.com/watch?v=${id}`,
+        source: 'youtube'
+      });
+      if (items.length >= 10) break;
+    }
+
+    return items;
+  } catch {
+    return [];
+  }
+}
+
+// Recherche via yt-dlp lui-même (ytsearch / scsearch) : titres, artistes et durées fiables
+async function searchWithYtdlp(prefix, query, source) {
+  try {
+    const bin = await ensureYtdlpBinary();
+    const { stdout } = await runBinary(
+      bin,
+      [`${prefix}8:${query}`, '--flat-playlist', '-J', '--no-warnings', '--force-ipv4', '--socket-timeout', '15'],
+      { timeout: 30000 }
+    );
+    const data = JSON.parse(String(stdout));
+
+    return (data.entries || [])
+      .filter(Boolean)
+      .map(entry => ({
+        title: String(entry.title || ''),
+        channel: String(entry.channel || entry.uploader || ''),
+        duration: Number(entry.duration || 0),
+        url:
+          entry.webpage_url ||
+          (source === 'youtube' && entry.id ? `https://www.youtube.com/watch?v=${entry.id}` : entry.url) ||
+          '',
+        source
+      }))
+      .filter(entry => entry.title && /^https?:\/\//i.test(entry.url));
+  } catch {
+    return [];
+  }
+}
+
+async function searchPlayCandidates(query) {
+  let list = await searchYouTubeWithMeta(query);
+  if (list.length < 3) list = list.concat(await searchWithYtdlp('ytsearch', query, 'youtube'));
+  if (!list.length) {
+    list = (await searchYouTubeCandidates(query)).map(item => ({ ...item, channel: '', duration: 0, source: 'youtube' }));
+  }
+  return rankPlayCandidates(query, list);
+}
+
+async function searchSoundcloudCandidates(query) {
+  return rankPlayCandidates(query, await searchWithYtdlp('scsearch', query, 'soundcloud'));
+}
+
+function playTitleLine(candidate) {
+  return `${candidate.title}${candidate.channel ? ` — ${candidate.channel}` : ''}`;
+}
+
+// Téléchargement d'une vidéo (TikTok, Instagram) avec yt-dlp, au format mp4 lisible par WhatsApp
+async function downloadVideoWithYtdlp(videoUrl) {
+  lastYtdlpFailure = '';
+
+  let bin;
+  try {
+    bin = await ensureYtdlpBinary();
+  } catch (error) {
+    lastYtdlpFailure = `Binaire yt-dlp indisponible : ${String(error?.message || error).slice(0, 200)}`;
+    return null;
+  }
+
+  const dir = path.join(os.tmpdir(), 'sitri-nel-video');
+  fs.mkdirSync(dir, { recursive: true });
+  const base = `vid_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+  try {
+    const args = [
+      videoUrl,
+      '-o', path.join(dir, `${base}.%(ext)s`),
+      '--no-playlist',
+      '--no-warnings',
+      '--force-ipv4',
+      '--socket-timeout', '20',
+      '--retries', '2',
+      '--max-filesize', `${Math.floor(CONFIG.maxMediaBytes / (1024 * 1024))}M`,
+      '-f', 'b[ext=mp4][vcodec^=avc1]/b[ext=mp4]/bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b',
+      '--merge-output-format', 'mp4'
+    ];
+
+    let ffmpegPath = null;
+    try {
+      const ffmpegStatic = await import('ffmpeg-static');
+      ffmpegPath = ffmpegStatic.default || null;
+    } catch {}
+    if (ffmpegPath) args.push('--ffmpeg-location', ffmpegPath);
+
+    await runBinary(bin, args, { timeout: 90000 });
+
+    const file = fs.readdirSync(dir).find(name => name.startsWith(base));
+    if (!file) {
+      lastYtdlpFailure = 'Aucune vidéo produite (trop lourde ou indisponible).';
+      return null;
+    }
+
+    let finalFile = file;
+    if (!/\.mp4$/i.test(file) && ffmpegPath) {
+      const converted = `${base}_conv.mp4`;
+      await runBinary(
+        ffmpegPath,
+        ['-y', '-i', path.join(dir, file), '-c:v', 'libx264', '-c:a', 'aac', '-movflags', '+faststart', path.join(dir, converted)],
+        { timeout: 90000 }
+      );
+      finalFile = converted;
+    }
+
+    const buffer = fs.readFileSync(path.join(dir, finalFile));
+    if (!buffer.length || buffer.length > CONFIG.maxMediaBytes) {
+      lastYtdlpFailure = 'Vidéo vide ou trop lourde pour WhatsApp.';
+      return null;
+    }
+
+    return { buffer, mimetype: 'video/mp4' };
+  } catch (error) {
+    const detail = String(error?.stderr || error?.message || '');
+    const line =
+      detail.split('\n').reverse().find(l => l.includes('ERROR')) || detail.split('\n').filter(Boolean).pop() || detail;
+    lastYtdlpFailure = line.replace(/^ERROR:\s*/, '').trim().slice(0, 300);
+    logger.warn({ error: lastYtdlpFailure }, 'yt-dlp : téléchargement vidéo impossible.');
+    return null;
+  } finally {
+    try {
+      for (const f of fs.readdirSync(dir)) {
+        if (f.startsWith(base)) fs.unlinkSync(path.join(dir, f));
+      }
+    } catch {}
+  }
+}
+
+// Xsc : SoundCloud (recherche par titre, ou lien soundcloud.com)
+async function handleSoundcloudCommand(jid, message, args) {
+  const input = String(args || '').trim() || getQuotedText(message);
+  if (!input) {
+    await sendReply(jid, '🎧 Utilisation : Xsc titre ou artiste  (ou un lien soundcloud.com)', message);
+    return;
+  }
+
+  await sendReply(jid, `🎧 Recherche SoundCloud : "${input.slice(0, 120)}"...`, message);
+
+  let target = null;
+  const directUrl = firstUrlIn(input);
+
+  if (directUrl) {
+    if (!/(^|\.)soundcloud\.com$/i.test(hostOfUrl(directUrl))) {
+      await sendReply(jid, '⚠️ Xsc accepte seulement les liens soundcloud.com (ou un titre à rechercher).', message);
+      return;
+    }
+    target = { url: directUrl, title: 'SoundCloud', channel: '' };
+  } else {
+    const found = await searchSoundcloudCandidates(input);
+    target = found.find(c => c.coverage >= PLAY_MIN_COVERAGE) || null;
+
+    if (!target) {
+      const closest = found.slice(0, 3);
+      await sendReply(
+        jid,
+        closest.length
+          ? `🔎 Je n'ai pas trouvé exactement « ${input} » sur SoundCloud.\n\nLes plus proches :\n${closest
+              .map((c, i) => `${i + 1}. ${playTitleLine(c)}\n   ${c.url}`)
+              .join('\n')}\n\nPrécise l'artiste : Xsc artiste - titre`
+          : `⚠️ Rien trouvé pour « ${input} » sur SoundCloud.`,
+        message
+      );
+      return;
+    }
+  }
+
+  const audio = await downloadAudioWithYtdlp(target.url, { soundcloud: true });
+  if (!audio) {
+    await sendReply(
+      jid,
+      `⚠️ Impossible de récupérer ce son pour le moment.\n🔗 ${target.url}` +
+        (cleanEnv(process.env.XPLAY_DEBUG) === '1' && isOwnerMessage(message) ? `\n\n🛠️ ${lastYtdlpFailure}` : ''),
+      message
+    );
+    return;
+  }
+
+  await sock.sendMessage(jid, { audio: audio.buffer, mimetype: audio.mimetype, ptt: false }, { quoted: message });
+  await sendReply(jid, `🎶 ${playTitleLine(target)}\n(source : SoundCloud)\n\n${SIGNATURE}`, message);
+}
+
+// Xtiktok / Xinsta : vidéo à partir d'un lien (ou en répondant à un message qui contient le lien)
+async function handleSocialVideoCommand(jid, message, command, args) {
+  const isTikTok = command === 'tiktok';
+  const platformName = isTikTok ? 'TikTok' : 'Instagram';
+  const hostOk = isTikTok ? /(^|\.)tiktok\.com$/i : /(^|\.)instagram\.com$/i;
+
+  const url = firstUrlIn(args) || firstUrlIn(getQuotedText(message));
+  if (!url) {
+    await sendReply(jid, `🎬 Utilisation : X${command} lien ${platformName}  (ou réponds à un message qui contient le lien)`, message);
+    return;
+  }
+
+  if (!hostOk.test(hostOfUrl(url))) {
+    await sendReply(jid, `⚠️ Ce lien n'est pas un lien ${platformName}.`, message);
+    return;
+  }
+
+  await sendReply(jid, `⏳ Téléchargement ${platformName} en cours...`, message);
+
+  const video = await downloadVideoWithYtdlp(url);
+  if (!video) {
+    await sendReply(
+      jid,
+      `⚠️ Impossible de télécharger cette vidéo ${platformName}.\n` +
+        (isTikTok
+          ? 'Vérifie que le lien est public (pas un diaporama photo).'
+          : "Instagram bloque souvent les serveurs : vérifie que la publication est publique, ou réessaie plus tard.") +
+        (cleanEnv(process.env.XPLAY_DEBUG) === '1' && isOwnerMessage(message) ? `\n\n🛠️ ${lastYtdlpFailure}` : ''),
+      message
+    );
+    return;
+  }
+
+  await sock.sendMessage(
+    jid,
+    { video: video.buffer, mimetype: video.mimetype, caption: `🎬 ${platformName}\n\n${SIGNATURE}` },
+    { quoted: message }
+  );
+}
+
 async function handlePlayOrVideoCommand(jid, message, command, args) {
   const query = String(args || '').trim();
   const isAudio = command === 'play';
@@ -5595,23 +6572,17 @@ async function handlePlayOrVideoCommand(jid, message, command, args) {
     message
   );
 
-  const results = await searchYouTubeCandidates(query);
-  const top = results[0];
-
-  if (!top?.url) {
-    await sendReply(
-      jid,
-      `⚠️ Aucun résultat trouvé pour "${query}". Réessaie avec un titre plus précis.`,
-      message
-    );
-    return true;
-  }
+  // Résultats classés par ressemblance avec la demande (titre + artiste), versions originales d'abord
+  const results = await searchPlayCandidates(query);
+  const matching = results.filter(c => c.coverage >= PLAY_MIN_COVERAGE);
+  const top = matching[0] || null;
 
   if (isAudio) {
-    // On essaie les 3 premiers résultats : certaines vidéos n'ont aucun format audio exploitable
     const playStartedAt = Date.now();
     const ytDetails = [];
-    for (const candidate of results.slice(0, 3)) {
+
+    // 1) YouTube : seulement les résultats qui correspondent vraiment à la demande
+    for (const candidate of matching.slice(0, 3)) {
       if (!candidate?.url) continue;
       // On n'essaie une autre vidéo que si l'échec précédent a été rapide
       if (Date.now() - playStartedAt > 25000) break;
@@ -5623,7 +6594,7 @@ async function handlePlayOrVideoCommand(jid, message, command, args) {
           { audio: audio.buffer, mimetype: audio.mimetype, ptt: false },
           { quoted: message }
         );
-        await sendReply(jid, `🎶 ${candidate.title || top.title}\n\n${SIGNATURE}`, message);
+        await sendReply(jid, `🎶 ${playTitleLine(candidate)}\n\n${SIGNATURE}`, message);
         return true;
       }
 
@@ -5633,11 +6604,15 @@ async function handlePlayOrVideoCommand(jid, message, command, args) {
       if (/Sign in|bot|reloaded|Binaire yt-dlp indisponible/i.test(lastYtdlpFailure)) break;
     }
 
-    // Plan B : SoundCloud (n'est pas bloqué comme YouTube sur les serveurs)
+    // 2) SoundCloud : on cherche le même morceau (même contrôle de correspondance)
     const youtubeFailure = ytDetails.join(' || ') || lastYtdlpFailure;
     const debugOwner = cleanEnv(process.env.XPLAY_DEBUG) === '1' && isOwnerMessage(message);
-    const sc = await downloadAudioWithYtdlp(`scsearch1:${query}`, { soundcloud: true });
-    if (sc) {
+    const scMatching = (await searchSoundcloudCandidates(query)).filter(c => c.coverage >= PLAY_MIN_COVERAGE);
+
+    for (const candidate of scMatching.slice(0, 2)) {
+      const sc = await downloadAudioWithYtdlp(candidate.url, { soundcloud: true });
+      if (!sc) continue;
+
       if (debugOwner) {
         await sendReply(
           jid,
@@ -5650,10 +6625,25 @@ async function handlePlayOrVideoCommand(jid, message, command, args) {
         { audio: sc.buffer, mimetype: sc.mimetype, ptt: false },
         { quoted: message }
       );
-      await sendReply(jid, `🎶 ${query}\n(source : SoundCloud)\n\n${SIGNATURE}`, message);
+      await sendReply(jid, `🎶 ${playTitleLine(candidate)}\n(source : SoundCloud)\n\n${SIGNATURE}`, message);
       return true;
     }
     lastYtdlpFailure = `YouTube : ${youtubeFailure} | SoundCloud : ${lastYtdlpFailure}`.slice(0, 700);
+  }
+
+  if (!top) {
+    // Rien ne correspond vraiment : on n'envoie jamais un autre morceau, on propose les plus proches
+    const closest = results.slice(0, 3);
+    await sendReply(
+      jid,
+      closest.length
+        ? `🔎 Je n'ai pas trouvé exactement « ${query} ».\n\nLes plus proches :\n${closest
+            .map((c, i) => `${i + 1}. ${playTitleLine(c)}\n   ${c.url}`)
+            .join('\n')}\n\nPrécise l'artiste : Xplay artiste - titre`
+        : `⚠️ Aucun résultat trouvé pour "${query}". Réessaie avec un titre plus précis.`,
+      message
+    );
+    return true;
   }
 
   const resolved = await resolveStreamUrl(top.url, isAudio ? 'audio' : 'video');
@@ -11188,17 +12178,23 @@ const KNOWN_COMMANDS = new Set([
   'daily', 'coins', 'p', 'rank', 'profil',
   'quiz', 'reponse',
   'img', 'play', 'video', 's', 'v', 'xi', 'reveal',
-  'tag', 'tagall', 'htag', 'hidetag', 'onlyadmin', 'kick', 'add', 'annonce', 'clear',
-  'on', 'off', 'restart', 'upt', 'menu', 'models',
+  'tag', 'tagall', 'htag', 'hidetag', 'onlyadmin', 'aud', 'audio', 'kick', 'add', 'annonce', 'clear',
+  'on', 'off', 'restart', 'upt', 'menu', 'models', 'sc', 'tiktok', 'insta', 'mute', 'unmute', 'antilink', 'antispam', 'welcome', 'goodbye', 'remini', 'gpt', 'deepseek', 'gemini',
   'start', 'recap', 'tab', 'end', 'kayon', 'kayoff', 'resume', 'source', 'lens', 'voix', 'firewall', 'block', 'unblock', 'diag', 'stock'
 ]);
 
-const COMMAND_ALIASES = { bloquer: 'block', debloquer: 'unblock', parefeu: 'firewall', antiban: 'firewall', ban: 'kick', spy: 'syp', synopsis: 'syp', sypnosis: 'syp', i: 'xi' };
+const COMMAND_ALIASES = { soundcloud: 'sc', instagram: 'insta', ig: 'insta', tt: 'tiktok', bloquer: 'block', debloquer: 'unblock', parefeu: 'firewall', antiban: 'firewall', ban: 'kick', spy: 'syp', synopsis: 'syp', sypnosis: 'syp', i: 'xi' };
 
 async function processCommand(message) {
   const jid = message?.key?.remoteJid;
 
   if (!jid || jid === 'status@broadcast') return;
+
+  // Modération de groupe (membre muet, liens, spam) : tous types de messages, avant toute commande
+  if (isGroupJid(jid) && !message?.key?.fromMe) {
+    const moderatedSender = getMessageSender(message);
+    if (moderatedSender && (await enforceGroupModeration(jid, message, moderatedSender, extractText(message) || ''))) return;
+  }
 
   const text = extractText(message);
   if (!text) {
@@ -11622,6 +12618,26 @@ async function processCommand(message) {
 
   if (command === 'play' || command === 'video') {
     await handlePlayOrVideoCommand(jid, message, command, args);
+    return;
+  }
+
+  if (command === 'sc') {
+    await handleSoundcloudCommand(jid, message, args);
+    return;
+  }
+
+  if (command === 'tiktok' || command === 'insta') {
+    await handleSocialVideoCommand(jid, message, command, args);
+    return;
+  }
+
+  if (command === 'remini') {
+    await handleReminiCommand(jid, message);
+    return;
+  }
+
+  if (command === 'gpt' || command === 'deepseek' || command === 'gemini') {
+    await handleModelCommand(jid, message, command, args);
     return;
   }
 
@@ -12149,6 +13165,10 @@ async function startBot() {
           logger.error({ error: error?.message }, 'Erreur de réception du message.');
         }
       }
+    });
+
+    socket.ev.on('group-participants.update', event => {
+      handleGroupParticipantsUpdate(event).catch(() => {});
     });
 
     const onContacts = contacts => {
